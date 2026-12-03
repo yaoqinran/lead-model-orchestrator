@@ -35,7 +35,7 @@ uv run --locked lmo run bench/sample.md --kind extract --chunk-chars 230 --mode 
 
 终端会显示作业 ID、规划、直接执行、委派排队和实际模型、校验、重试或接管，以及 DeepSeek 终审。短任务可能由主模型直接完成，此时进度会显示计划委派 0 段。看到次模型对应的任务通过校验，并且末尾 JSON 的 `accepted` 为 `true`、`metering.secondary` 有实际调用记录，就验证了协作链路。另一窗口可用 `uv run --locked lmo status <run_id>` 复查已入队任务的状态。进度走 stderr，最终 JSON 走 stdout。用 `--no-progress` 关闭实时日志。
 
-用同一批样本对比 DeepSeek 单独执行和固定委派。表中的 P95 只统计通过的交付，DeepSeek Token 按各组通过的交付计。完整结果可在 `--report` 指定的 JSON 中查看。
+用同一批样本对比 DeepSeek 单独执行和固定委派。表中的 P95 和每份交付的 DeepSeek Token 只统计通过的交付，失败样例会列出原因。完整结果可在 `--report` 指定的 JSON 中查看。
 
 ```powershell
 uv run --locked lmo bench bench/pilot.json --modes primary fixed --repeat 1 --warmup 0 --table --report .lmo/compare.json

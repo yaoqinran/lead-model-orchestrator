@@ -48,11 +48,12 @@ async def replay_case(service, who, mode, case, segments, seconds, use_tools, su
     except LMOError as error:
         report = {"accepted": False, "missing": {"run": error.code}}
     elapsed = (time.perf_counter() - submitted) * 1000
-    output = json.dumps(report.get("output"), ensure_ascii=False)
+    output = json.dumps(report.get("output"), ensure_ascii=False).casefold()
     parts = (report.get("metering") or {}).get("primary", [])
     secondary = (report.get("metering") or {}).get("secondary", [])
-    critical = any(phrase.casefold() in output.casefold() for phrase in case.forbidden)
-    quality = report["accepted"] and all(phrase.casefold() in output.casefold() for phrase in case.required)
+    forbidden = [phrase for phrase in case.forbidden if phrase.casefold() in output]
+    missing_required = [phrase for phrase in case.required if phrase.casefold() not in output]
+    quality = report["accepted"] and not missing_required
     expired = elapsed > seconds * 1000 or any(
         error in ("DEADLINE", "TIMEOUT") for error in report.get("missing", {}).values()
     )
@@ -61,8 +62,10 @@ async def replay_case(service, who, mode, case, segments, seconds, use_tools, su
         "bucket": case.bucket,
         "mode": mode,
         "elapsed_ms": elapsed,
-        "passed": quality and not critical and not expired,
-        "critical_error": critical,
+        "passed": quality and not forbidden and not expired,
+        "critical_error": bool(forbidden),
+        "forbidden_matches": forbidden,
+        "missing_required": missing_required,
         "timeout": expired,
         "primary_usage": aggregate_usage(parts) if "metering" in report else None,
         "total_usage": aggregate_usage(parts + secondary) if "metering" in report else None,
@@ -191,13 +194,34 @@ def comparison_table(report):
         )
     widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
     heading, *body = rows
-    return "\n".join(
-        [
-            "  ".join(label.ljust(width) for label, width in zip(heading, widths, strict=True)),
-            "  ".join("-" * width for width in widths),
-        ]
-        + ["  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)) for row in body]
+    lines = [
+        "  ".join(label.ljust(width) for label, width in zip(heading, widths, strict=True)),
+        "  ".join("-" * width for width in widths),
+        *("  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)) for row in body),
+    ]
+    failures = Counter(
+        (row["mode"], row["case"], failure_reason(row)) for row in report["deliveries"] if not row["passed"]
     )
+    if failures:
+        lines.extend(("", "Failed cases"))
+        visible = failures.most_common(10)
+        for (mode, case, reason), count in visible:
+            lines.append(f"  {mode} / {case} ({count}): {reason}")
+        remaining = sum(failures.values()) - sum(count for _, count in visible)
+        if remaining:
+            lines.append(f"  {remaining} more failed deliveries in the full JSON report")
+    return "\n".join(lines)
+
+
+def failure_reason(row):
+    reasons = list(dict.fromkeys(row["missing"].values()))
+    if row["timeout"] and not {"DEADLINE", "TIMEOUT"}.intersection(reasons):
+        reasons.append("deadline exceeded")
+    if row["output"] is not None and row["missing_required"]:
+        reasons.append(f"missing required: {', '.join(row['missing_required'])}")
+    if row["forbidden_matches"]:
+        reasons.append(f"forbidden match: {', '.join(row['forbidden_matches'])}")
+    return " · ".join(reasons) or "delivery not accepted"
 
 
 async def benchmark_model(settings, gateway, args):

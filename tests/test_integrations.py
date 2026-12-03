@@ -111,7 +111,12 @@ def test_cli_workflow_and_replay(settings):
             (manifest.parent / "example.md").write_text("记录用 SQLite", encoding="utf-8")
             manifest.write_text(
                 json.dumps(
-                    {"cases": [{"id": "A", "input": "example.md", "kind": "summary", "required": ["SQLite"]}]}
+                    {
+                        "cases": [
+                            {"id": "A", "input": "example.md", "kind": "summary", "required": ["SQLite"]},
+                            {"id": "B", "input": "example.md", "kind": "summary", "required": ["Redis"]},
+                        ]
+                    }
                 ),
                 encoding="utf-8",
             )
@@ -129,7 +134,8 @@ def test_cli_workflow_and_replay(settings):
             assert all(item["passed"] == 1 for item in report["stats"].values())
             assert report["stats"]["primary"]["primary_backend_queue_p95_ms"] is None
             table = comparison_table(report)
-            assert "Worker attempts" in table and "fixed" in table and "1/1" in table
+            assert "Worker attempts" in table and "fixed" in table and "1/2" in table
+            assert "fixed / B (1): missing required: Redis" in table
 
     asyncio.run(go())
 
