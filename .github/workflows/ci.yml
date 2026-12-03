@@ -30,4 +30,5 @@ jobs:
         with:
           name: lmo-harness-windows
           path: .lmo/local-dsh-lmo-*.tgz
+          include-hidden-files: true
           if-no-files-found: error
