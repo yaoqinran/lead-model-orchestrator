@@ -11,3 +11,23 @@ jobs:
       - run: uv sync --locked --python 3.12
       - run: uv run --locked ruff check
       - run: uv run --locked pytest -q
+  harness-plugin:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: plugins/dsh-lmo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: plugins/dsh-lmo/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lmo-harness-windows
+          path: .lmo/local-dsh-lmo-*.tgz
+          if-no-files-found: error

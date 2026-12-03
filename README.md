@@ -2,6 +2,10 @@
 
 LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可校验的子任务交给 Qwen。独立 CLI 和 Codex MCP 使用同一套任务契约与 SQLite 状态。
 
+## DeepSeek Harness 桌面端
+
+要在日常对话中使用 LMO，请安装 [Harness 插件](plugins/dsh-lmo/README.md)。在「设置 → 模型 → LMO」配置主、次模型，在聊天框下方选择 **LMO**。次模型实际执行的任务会显示在同一轮的「LMO · 次模型活动」中。首版适配 Harness `0.2.2-rc.5` 和 OpenAI Chat Completions。
+
 ## 本机搭建
 
 在项目根目录用 PowerShell 执行。需要 64 位 Python 3.12 和 uv。

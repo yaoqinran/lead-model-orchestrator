@@ -1,0 +1,138 @@
+import { PROTOCOL, type Endpoint } from './config.ts'
+
+export type WireCall = { id: string; type: 'function'; function: { name: string; arguments: string } }
+export type WireMessage = {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string | null
+  tool_call_id?: string
+  reasoning_content?: string
+  tool_calls?: WireCall[]
+}
+export type Tool = { type: 'function'; function: { name: string; description: string; parameters: object } }
+export type Credentials = (endpoint: Endpoint) => Promise<string>
+
+export class GatewayError extends Error {
+  constructor(readonly code: string, readonly status?: number, readonly retryAfter?: number) {
+    super(status ? `${code} (HTTP ${status})` : code)
+  }
+  get retryable() { return ['RATE_LIMIT', 'UPSTREAM', 'TRANSPORT', 'TIMEOUT'].includes(this.code) }
+}
+
+export class Gateway {
+  constructor(private readonly credential: Credentials, private readonly fetcher: typeof fetch = fetch) {}
+
+  async request(endpoint: Endpoint, route: string, signal: AbortSignal, payload?: object, draftKey?: string) {
+    if (endpoint.protocol !== PROTOCOL) throw new GatewayError('UNSUPPORTED_PROTOCOL')
+    const key = draftKey || await this.credential(endpoint)
+    if (!key) throw new GatewayError('MISSING_CREDENTIAL')
+    signal.throwIfAborted()
+    let reply: Response
+    try {
+      reply = await this.fetcher(endpoint.baseURL + route, {
+        method: payload ? 'POST' : 'GET', redirect: 'error', signal,
+        headers: { Authorization: `Bearer ${key}`, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+      })
+    } catch (error) {
+      signal.throwIfAborted()
+      throw new GatewayError('TRANSPORT')
+    }
+    if (reply.ok) return reply
+    await reply.body?.cancel()
+    const status = reply.status
+    const seconds = Number(reply.headers.get('retry-after'))
+    throw new GatewayError(status === 429 ? 'RATE_LIMIT' : status === 401 || status === 403 ? 'AUTH'
+      : status === 408 ? 'TIMEOUT' : status >= 500 ? 'UPSTREAM' : 'BAD_REQUEST',
+    status, Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined)
+  }
+
+  async models(endpoint: Endpoint, signal: AbortSignal, key?: string): Promise<string[]> {
+    const reply = await this.request(endpoint, '/models', signal, undefined, key)
+    const body = await reply.json()
+    if (!Array.isArray(body?.data)) throw new GatewayError('BAD_OUTPUT')
+    return [...new Set<string>(body.data.map((row: any) => row?.id)
+      .filter((id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 200))].slice(0, 500)
+  }
+
+  async complete(endpoint: Endpoint, model: string, messages: WireMessage[], signal: AbortSignal, options: {
+    tools?: Tool[]; maxTokens?: number; key?: string; toolChoice?: object; thinking?: boolean
+  } = {}): Promise<{ message: WireMessage; usage?: any }> {
+    const reply = await this.request(endpoint, '/chat/completions', signal, {
+      model, messages, max_tokens: options.maxTokens ?? 1024,
+      ...(options.tools?.length ? { tools: options.tools } : {}),
+      ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),
+      ...(options.thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: options.thinking } }),
+    }, options.key)
+    const body = await reply.json()
+    const message = body?.choices?.[0]?.message
+    if (!message || (typeof message.content !== 'string' && !Array.isArray(message.tool_calls))) {
+      throw new GatewayError('BAD_OUTPUT')
+    }
+    return { message, usage: body.usage }
+  }
+
+  async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string) {
+    const reply = await this.request(endpoint, '/chat/completions', signal,
+      { ...payload, stream: true, stream_options: { include_usage: true } }, key)
+    if (!reply.body) throw new GatewayError('BAD_OUTPUT')
+    const reader = reply.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let finished = false
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true })
+        if (buffer.length > 1_048_576) throw new GatewayError('BAD_OUTPUT')
+        let newline
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, newline).trim()
+          buffer = buffer.slice(newline + 1)
+          if (!line.startsWith('data:')) continue
+          const content = line.slice(5).trim()
+          if (content === '[DONE]') return
+          if (!content) continue
+          let packet
+          try { packet = JSON.parse(content) } catch { throw new GatewayError('BAD_OUTPUT') }
+          if (packet.error) throw new GatewayError('UPSTREAM')
+          if (packet.choices?.some((choice: any) => choice.finish_reason)) finished = true
+          yield packet
+        }
+        if (done) break
+      }
+      if (!finished) throw new GatewayError('TRANSPORT')
+    } finally {
+      await reader.cancel().catch(() => {})
+      reader.releaseLock()
+    }
+  }
+}
+
+export async function probePrimary(gateway: Gateway, endpoint: Endpoint, model: string, signal: AbortSignal, key?: string) {
+  const tools: Tool[] = [{ type: 'function', function: {
+    name: 'lmo_probe', description: 'Call this tool to verify the connection.',
+    parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+  } }]
+  const prompt: WireMessage = { role: 'user', content: 'Call lmo_probe now. After the tool responds, reply with OK.' }
+  const probe = await gateway.complete(endpoint, model, [prompt], signal, { tools, key, maxTokens: 1024 })
+  const call = probe.message.tool_calls?.[0]
+  if (!call || call.function.name !== 'lmo_probe') throw new GatewayError('TOOL_UNSUPPORTED')
+  let text = ''
+  for await (const packet of gateway.stream(endpoint, {
+    model, messages: [prompt, probe.message, { role: 'tool', tool_call_id: call.id, content: 'Connection verified.' }],
+    tools, max_tokens: 1024,
+  }, signal, key)) {
+    text += packet.choices?.[0]?.delta?.content ?? ''
+  }
+  if (!text.trim()) throw new GatewayError('STREAM_UNSUPPORTED')
+}
+
+export function usageFrom(body: any) {
+  if (!Number.isFinite(body?.prompt_tokens) || !Number.isFinite(body?.completion_tokens)) return undefined
+  const cache = body.prompt_tokens_details?.cached_tokens ?? 0
+  return {
+    inputTokens: Math.max(0, body.prompt_tokens - cache), outputTokens: body.completion_tokens,
+    ...(cache ? { cacheReadTokens: cache } : {}),
+    ...(Number.isFinite(body.total_tokens) ? { totalTokens: body.total_tokens } : {}),
+  }
+}
