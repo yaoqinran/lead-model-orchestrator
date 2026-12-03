@@ -28,6 +28,7 @@ packages = ["src/lmo"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "skills/master-orchestrator/SKILL.md" = "lmo/master-orchestrator.md"
+"config/harnesses/codex.toml" = "lmo/codex-template.toml"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

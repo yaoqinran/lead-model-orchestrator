@@ -3,6 +3,7 @@
 import difflib
 import json
 import os
+from importlib.resources import files
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -52,6 +53,16 @@ def parse_config(text):
     return doc
 
 
+def codex_entry(settings, principal):
+    template = files("lmo").joinpath("codex-template.toml")
+    if not template.is_file():
+        template = Path(__file__).resolve().parents[2] / "config/harnesses/codex.toml"
+    entry = parse_config(template.read_text(encoding="utf-8"))["mcp_servers"]["lmo"].unwrap()
+    entry["url"] = f"http://127.0.0.1:{settings.port}/mcp"
+    entry["bearer_token_env_var"] = principal.token_env
+    return entry
+
+
 def sync_codex(root, settings, principal, action):
     target = root / ".codex/config.toml"
     skill = root / ".agents/skills/master-orchestrator/SKILL.md"
@@ -86,12 +97,7 @@ def sync_codex(root, settings, principal, action):
             raise
         backup.unlink()
         return "Restored the project Codex configuration and Skill."
-    desired = {
-        "url": f"http://127.0.0.1:{settings.port}/mcp",
-        "bearer_token_env_var": principal.token_env,
-        "startup_timeout_sec": 10,
-        "tool_timeout_sec": 20,
-    }
+    desired = codex_entry(settings, principal)
     new_skill = skill_text()
     if state:
         if existing == desired and current_skill == new_skill:
