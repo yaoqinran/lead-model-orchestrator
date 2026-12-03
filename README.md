@@ -1,4 +1,4 @@
-# 领模 LMO
+# LMO
 
 LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可校验的子任务交给 Qwen。独立 CLI 和 Codex MCP 使用同一套任务契约与 SQLite 状态。
 
