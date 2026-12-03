@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "lmo"
+name = "lead-model-orchestrator"
 version = "0.1.0"
 description = "Local DeepSeek and Qwen task orchestration"
 readme = "README.md"
