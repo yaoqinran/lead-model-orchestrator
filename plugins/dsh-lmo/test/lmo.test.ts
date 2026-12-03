@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { parsePool, PROTOCOL } from '../src/config.ts'
+import { importableProvider, parsePool, PROTOCOL } from '../src/config.ts'
 import { Gateway } from '../src/gateway.ts'
 import { Tasks } from '../src/tasks.ts'
 import { applyReviewed, IsolatedWorkspace, projectPath } from '../src/workspace.ts'
@@ -26,6 +26,19 @@ test('validates a unique lead, endpoint bindings and local credential addresses'
   for (const path of ['.git/config', '../outside', 'C:\\file.txt', 'src/file.txt:stream', 'src/AUX']) {
     assert.throws(() => projectPath(path), /LMO_PATH/)
   }
+})
+
+test('imports Chat Completions catalogs and persists the provider binding alongside manual endpoints', () => {
+  const profile = { api: PROTOCOL, baseURL: 'http://127.0.0.1/v1/', apiKeyEnv: 'PROVIDER_KEY',
+    models: [{ id: 'test-lead', name: 'Lead', contextWindow: 128_000 }, { id: 'test-worker' }] }
+  const source = importableProvider('test-provider', 'Existing Provider', profile)
+  assert.equal(source?.baseURL, 'http://127.0.0.1/v1')
+  assert.deepEqual(source?.models.map(row => [row.id, row.contextWindow]), [['test-lead', 128_000], ['test-worker', 64_000]])
+  assert.equal(importableProvider('test-provider', 'Existing Provider', { ...profile, api: 'openai-responses' }), undefined)
+  assert.throws(() => importableProvider('test-provider', 'Existing Provider', { ...profile, baseURL: 'http://user:key@localhost/v1' }))
+  const imported = parsePool({ ...pool, endpoints: [{ ...pool.endpoints[0], provider: 'test-provider' }] })
+  assert.equal(imported.endpoints[0].provider, 'test-provider')
+  assert.equal(parsePool(pool).endpoints[0].provider, undefined)
 })
 
 test('converts fragmented OpenAI SSE while preserving terminal usage packets', async () => {

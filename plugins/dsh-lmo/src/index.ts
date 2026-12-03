@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { join, isAbsolute, resolve, relative } from 'node:path'
 import { homedir } from 'node:os'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { MODEL, ROUTE, PROTOCOL, apiBase, asObject, bounded, endpointId, parsePool, type Endpoint, type Pool } from './config.ts'
+import { MODEL, ROUTE, PROTOCOL, apiBase, asObject, bounded, endpointId, importableProvider, parsePool, type Endpoint, type Pool } from './config.ts'
 import { Gateway, GatewayError, probePrimary } from './gateway.ts'
 import { LeadRoute } from './model-route.ts'
 import { Tasks, type Job, type Turn } from './tasks.ts'
@@ -104,8 +104,27 @@ export function apply(ctx: any, config: any) {
     const raw = config.pool.get()
     return raw === null || raw === undefined ? undefined : parsePool(raw)
   }
+  function sources() {
+    const profile = ctx.get('settings')?.describe({ redactSecrets: true })
+      .find((row: any) => row.ns === 'llm-pi-ai')?.value?.providers
+    return ctx.llm.listConfigurableProviders().flatMap((entry: any) => {
+      if (entry.settingsNs !== 'llm-pi-ai' || !Object.hasOwn(profile ?? {}, entry.provider)) return []
+      try {
+        const source = importableProvider(entry.provider, entry.displayName, profile[entry.provider])
+        if (!source) return []
+        credentialRef(source.ref)
+        return [source]
+      } catch { return [] }
+    }) as NonNullable<ReturnType<typeof importableProvider>>[]
+  }
+  function sourceOf(endpoint: Endpoint) {
+    const source = sources().find(row => row.id === endpoint.provider)
+    if (!source || source.baseURL !== endpoint.baseURL) throw new Error('LMO_IMPORT_REFRESH_REQUIRED')
+    return source
+  }
+  const credentialOf = (endpoint: Endpoint) => endpoint.provider ? credentialRef(sourceOf(endpoint).ref) : keyOf(endpoint)
   const gateway = new Gateway(async endpoint => {
-    const value = (await ctx.credentials.resolve(keyOf(endpoint)))?.value
+    const value = (await ctx.credentials.resolve(credentialOf(endpoint)))?.value
     if (!value) throw new GatewayError('MISSING_CREDENTIAL')
     return value
   })
@@ -117,9 +136,6 @@ export function apply(ctx: any, config: any) {
   const lead = new LeadRoute(activePool, gateway)
   const registration = ctx.llm.registerAdapter([ROUTE], lead)
   ctx.effect(() => registration)
-  ctx.effect(() => ctx.llm.registerConfigurableProviders([{
-    provider: ROUTE, displayName: 'LMO', settingsNs: name, settingsPath: [],
-  }]))
   ctx.inject(['settings'], (settingsCtx: any) => {
     settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
   })
@@ -224,10 +240,14 @@ export function apply(ctx: any, config: any) {
       const keys = new Map<string, string | undefined>()
       for (const endpoint of pool.endpoints) {
         const value = parseKey(submitted[endpoint.id])
+        if (endpoint.provider && value) throw new Error('LMO_IMPORTED_CREDENTIAL')
         if (value) keys.set(endpoint.id, value)
       }
       for (const model of [pool.primary, ...pool.workers]) {
         const endpoint = pool.endpoints.find(item => item.id === model.endpoint)!
+        if (endpoint.provider && !sourceOf(endpoint).models.some(row => row.id === model.id)) {
+          throw new Error('LMO_IMPORT_MODEL_UNAVAILABLE')
+        }
         const key = keys.get(endpoint.id)
         if (model === pool.primary) await probePrimary(gateway, endpoint, model.id, signal, key)
         else await gateway.complete(endpoint, model.id, [{ role: 'user', content: 'Reply with OK.' }],
@@ -277,9 +297,14 @@ export function apply(ctx: any, config: any) {
           }
           if (req.method === 'GET' && action === 'settings') {
             const pool = activePool()
-            const credentials = await Promise.all((pool?.endpoints ?? []).map(async endpoint => [endpoint.id,
-              Boolean((await ctx.credentials.describe(keyOf(endpoint)))?.configured)]))
-            return json(res, 200, { pool: pool ?? null, credentials: Object.fromEntries(credentials) })
+            const configured = async (ref: string) => Boolean((await ctx.credentials.describe(credentialRef(ref)))?.configured)
+            const imports = await Promise.all(sources().map(async ({ ref, ...source }) =>
+              ({ ...source, configured: await configured(ref) })))
+            const credentials = await Promise.all((pool?.endpoints ?? []).map(async endpoint => {
+              try { return [endpoint.id, await configured(credentialOf(endpoint))] }
+              catch { return [endpoint.id, false] }
+            }))
+            return json(res, 200, { pool: pool ?? null, imports, credentials: Object.fromEntries(credentials) })
           }
           if (req.method !== 'POST' || !['models', 'save'].includes(action ?? '')) return json(res, 405, { error: 'LMO_METHOD' })
           const body = await requestBody(req)

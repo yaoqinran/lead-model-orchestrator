@@ -4,7 +4,7 @@ export const ENDPOINT_LIMIT = 8
 export const PROTOCOL = 'openai-completions'
 
 export type Model = { id: string; endpoint: string; contextWindow: number }
-export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL }
+export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string }
 export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number }
 
 export function asObject(input: unknown): Record<string, unknown> {
@@ -44,6 +44,7 @@ export function parsePool(input: unknown): Pool {
     return {
       id: endpointId(entry.id), name: bounded(entry.name, 80, 'endpoint name'),
       baseURL: apiBase(entry.baseURL), protocol: PROTOCOL,
+      ...(entry.provider === undefined ? {} : { provider: bounded(entry.provider, 100, 'provider') }),
     } as Endpoint
   })
   const endpointIds = new Set(endpoints.map(entry => entry.id))
@@ -72,4 +73,18 @@ export function parsePool(input: unknown): Pool {
   return { endpoints, primary, workers, parallel }
 }
 
-export const upstream = (endpoint: string) => `lmo-upstream-${endpoint}`
+export function importableProvider(id: string, displayName: string, value: unknown) {
+  const profile = asObject(value)
+  if (profile.api !== PROTOCOL || typeof profile.apiKeyEnv !== 'string' || !Array.isArray(profile.models)) return undefined
+  const baseURL = apiBase(profile.baseURL)
+  const models = profile.models.flatMap(value => {
+    const row = asObject(value)
+    if (typeof row.id !== 'string' || !row.id.trim() || row.id.length > 200 || /[\x00-\x1f]/.test(row.id)) return []
+    return [{ id: row.id, name: typeof row.name === 'string' ? row.name : row.id,
+      contextWindow: Number.isSafeInteger(row.contextWindow) && Number(row.contextWindow) >= 4096
+        ? Number(row.contextWindow) : 64_000 }]
+  })
+  if (!models.length) return undefined
+  return { id: bounded(id, 100, 'provider'), name: bounded(displayName, 80, 'provider name'), baseURL,
+    ref: profile.apiKeyEnv, models: [...new Map(models.map(row => [row.id, row])).values()] }
+}
