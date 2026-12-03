@@ -1,0 +1,17 @@
+/.venv/
+/.lmo/
+/.pytest_cache/
+/.ruff_cache/
+/dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+/.env*
+!/.env.example
+/config/*.local.yaml
+/.codex/config.toml
+/.codex/config.toml.lmo*
+/.agents/skills/master-orchestrator/
+*.sqlite*
+*.docx
+*.pdf

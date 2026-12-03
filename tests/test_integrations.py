@@ -1,0 +1,146 @@
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+from conftest import json_reply, mocked_gateway
+from starlette.testclient import TestClient
+from test_tasks import task
+
+from lmo.bench import benchmark
+from lmo.harness import sync_codex
+from lmo.mcp_server import build_app
+from lmo.orchestrator.service import Service
+from lmo.orchestrator.workflow import Workflow
+from lmo.providers.openai import Gateway
+
+
+def test_codex_preview_apply_restore(settings, tmp_path):
+    path = tmp_path / ".codex/config.toml"
+    path.parent.mkdir()
+    before = '# keep this comment\n[mcp_servers.other]\nurl = "https://example.invalid"\n'
+    path.write_text(before, encoding="utf-8")
+    me = settings.principals[0]
+    assert "mcp_servers.lmo" in sync_codex(tmp_path, settings, me, "preview")
+    assert path.read_text() == before
+    sync_codex(tmp_path, settings, me, "apply")
+    assert "mcp_servers.lmo" in path.read_text()
+    with path.open("a", encoding="utf-8") as target:
+        target.write("\n[mcp_servers.new]\nurl = 'https://example.invalid'\n")
+    sync_codex(tmp_path, settings, me, "restore")
+    assert "mcp_servers.lmo" not in path.read_text() and "mcp_servers.new" in path.read_text()
+    assert "# keep this comment" in path.read_text()
+
+
+def test_mcp_http_auth_and_project_scope(settings, monkeypatch):
+    monkeypatch.setenv("TEST_LMO_TOKEN", "local-pilot")
+    monkeypatch.setenv("TEST_LMO_OTHER_TOKEN", "local-other")
+    gateway = asyncio.run(mocked_gateway(lambda request: json_reply({"quotes": ["SQLite"]})))
+    service = Service(settings, gateway)
+    me = settings.principals[0]
+    run, (ref,) = service.store.create_run(me, ["SQLite"])
+    headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer local-pilot"}
+
+    def rpc(client, method, params=None, auth=None):
+        return client.post(
+            "/mcp",
+            headers=auth or headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params or {},
+            },
+        )
+
+    with TestClient(build_app(service), base_url=f"http://127.0.0.1:{settings.port}") as client:
+        assert rpc(client, "tools/list", auth={"Accept": "application/json"}).status_code == 401
+        assert (
+            rpc(client, "tools/list", auth=headers | {"Origin": "https://example.invalid"}).status_code == 403
+        )
+        result = rpc(client, "tools/list").json()
+        assert len(result["result"]["tools"]) == 6
+        send = rpc(
+            client,
+            "tools/call",
+            {"name": "dispatch_task", "arguments": {"task": task(run, ref).model_dump(mode="json")}},
+        ).json()
+        assert not send["result"].get("isError"), send
+        for _ in range(50):
+            result = rpc(
+                client, "tools/call", {"name": "get_task_result", "arguments": {"run_id": run}}
+            ).json()
+            if result["result"]["structuredContent"]["tasks"][0]["status"] == "succeeded":
+                break
+            time.sleep(0.05)
+        artifact = result["result"]["structuredContent"]["tasks"][0]["artifact_refs"][0]
+        params = {"name": "read_artifact", "arguments": {"run_id": run, "artifact_ref": artifact}}
+        assert "SQLite" in rpc(client, "tools/call", params).json()["result"]["structuredContent"]["content"]
+        assert rpc(client, "tools/call", params, headers | {"Authorization": "Bearer local-other"}).json()[
+            "result"
+        ]["isError"]
+    asyncio.run(gateway.client.aclose())
+
+
+def flow_handler(request):
+    data = json.loads(request.content)
+    user = json.loads(data["messages"][-1]["content"])
+    if "goal" in user:
+        return json_reply({"objective": "验收服务说明", "delegate": [0]})
+    if "partials" in user:
+        part = next(iter(user["partials"].values()))
+        return json_reply({"output": part, "retry": {}})
+    if user["schema"].get("quotes") is not None:
+        chunk = user["inputs"][0]
+        return json_reply({"quotes": [fact for fact in ("SQLite", "三次") if fact in chunk]})
+    return json_reply({"summary": "服务使用 SQLite。", "key_points": ["SQLite"]})
+
+
+def test_cli_workflow_and_replay(settings):
+    async def go():
+        async with await mocked_gateway(flow_handler) as gateway:
+            service = Service(settings, gateway)
+            me = settings.principals[0]
+            async with service.workers():
+                result = await Workflow(service, me, use_tools=False).run(["记录用 SQLite"], "extract", 10)
+            assert result["accepted"] and result["output"]["quotes"] == ["SQLite"]
+            assert len(result["metering"]["secondary"]) == 1
+            manifest = settings.database.parent / "replay.json"
+            (manifest.parent / "example.md").write_text("记录用 SQLite", encoding="utf-8")
+            manifest.write_text(
+                json.dumps(
+                    {"cases": [{"id": "A", "input": "example.md", "kind": "summary", "required": ["SQLite"]}]}
+                ),
+                encoding="utf-8",
+            )
+            args = SimpleNamespace(
+                manifest=manifest,
+                modes=["primary", "fixed", "dynamic"],
+                repeat=1,
+                warmup=0,
+                concurrency=1,
+                arrival_rate=None,
+                seconds=10,
+                structured_plan=True,
+            )
+            report = await benchmark(service, me, args)
+            assert all(item["passed"] == 1 for item in report["stats"].values())
+            assert report["stats"]["primary"]["primary_backend_queue_p95_ms"] is None
+
+    asyncio.run(go())
+
+
+def test_real_gateway_adapter_never_substitutes_mock(settings):
+    async def go():
+        from lmo.providers.openai import ProviderError
+
+        async with Gateway() as gateway:
+            await gateway.client.aclose()
+            gateway.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(401)))
+            import pytest
+
+            with pytest.raises(ProviderError, match="HTTP 401"):
+                await gateway.chat(settings.primary, [{"role": "user", "content": "ping"}], 64)
+
+    asyncio.run(go())

@@ -1,0 +1,61 @@
+# 领模 LMO
+
+LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可校验的子任务交给 Qwen。独立 CLI 和 Codex MCP 使用同一套任务契约与 SQLite 状态。
+
+## 本机搭建
+
+在项目根目录用 PowerShell 执行。需要 64 位 Python 3.12 和 uv。
+
+```powershell
+uv sync --locked --python 3.12
+Copy-Item config/gateway.example.yaml config/gateway.local.yaml
+```
+
+在 `config/gateway.local.yaml` 填写实际的 Chat Completions 网关地址、模型 ID、上下文和并发限制。地址填写到网关的 API 前缀，例如 `https://gateway.example.invalid/v1`。通过本机环境变量提供配置中引用的 `LMO_MODEL_API_KEY`。多项目配置使用不同的 MCP 令牌，任务和产物的访问范围由令牌对应的租户和项目确定。
+
+已有 DeepSeek Harness 凭据时，可在本机网关配置中为相应模型显式设置 `credential_file`，并让 `token_env` 与其凭据条目的名称一致。环境变量优先，文件仅在没有相应环境变量时读取，密钥不用复制到项目配置。
+
+```powershell
+uv run --locked lmo doctor
+uv run --locked lmo run bench/sample.md --kind summary
+uv run --locked lmo run bench/sample.md --kind extract --chunk-chars 230
+```
+
+`doctor` 发少量请求，分别检查模型列表、实际生成、DeepSeek 流式输出和工具结果回传。GPU 共用情况由推理服务侧确认。DeepSeek 网关不提供原生函数调用时，可以加 `--structured-plan` 明确使用结构化方案。输出的 `accepted` 代表流程验收状态，`missing` 给出未完成的部分。未知用量保留为 `null`。
+
+对于网关已验证支持这些选项的 Qwen 实例，可以在本机配置使用 `enable_thinking: false` 和 `json_mode: true`，让短结构化任务直接输出 JSON。选项按实例配置。
+
+## Codex 接入
+
+为本机服务生成随机令牌。用从同一个 PowerShell 会话启动的 Codex CLI 继承该令牌，或通过你的本机环境变量管理方式向 Codex 提供同一令牌。
+
+```powershell
+$env:LMO_MCP_TOKEN = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+$env:NO_PROXY = (@($env:NO_PROXY, '127.0.0.1', 'localhost') | Where-Object { $_ }) -join ','
+.\scripts\sync-codex.ps1 preview
+.\scripts\sync-codex.ps1 apply
+uv run --locked lmo prepare bench/sample.md --chunk-chars 230
+uv run --locked lmo serve
+```
+
+启动后在已信任的项目中用 `codex mcp list` 检查 `lmo`。提供 `prepare` 返回的作业 ID 和输入引用，让 Codex 使用 `master-orchestrator` Skill，先查询容量，再派发任务并核对结果。用 `.\scripts\sync-codex.ps1 restore` 恢复接入前的项目配置。MCP 只绑定 `127.0.0.1`。若要让 Codex 自身使用内网 DeepSeek，模型提供方需要兼容 Codex 的 Responses 流程，须在实际客户端单独验收。
+
+## 任务契约与运行中断
+
+`TaskSpec` 和 `TaskResult` 的 `schema_version` 均为 `1`。截止时间提交为带时区的 RFC 3339 时间。先运行 `prepare` 获得输入引用。批次只接收同一作业内已就绪的任务，依赖任务需要已有已发布的产物。提交返回句柄，轮询 `get_task_result` 获取状态和版本，用 `read_artifact` 的 `next_offset` 分页阅读。对失败或已成功但需要调整的结果，用最新版本和具体反馈调用 `retry_task`。
+
+任务首次尝试和重试总共最多三次。对超时或失联的请求，SQLite 保留在途容量直到配置的等待上界。将 `uncertain_seconds` 设为足以覆盖网关请求在本地中断后仍可能运行的时间，真实上界由网关运营方确认。重启使用同一数据库，过期租约的结果不能覆盖新尝试。健康检查可通过 `get_pool_status`，作业状态可通过 `lmo status <run_id>` 查看。
+
+## 测试和回放
+
+```powershell
+uv run --locked ruff check
+uv run --locked pytest -q
+uv run --locked lmo bench-model qwen bench/sample.md --concurrency 2 --requests 12
+uv run --locked lmo bench bench/pilot.json --concurrency 2 --repeat 3 --report .lmo/pilot.json
+uv run --locked lmo bench bench/pilot.json --arrival-rate 0.5 --repeat 3 --modes primary fixed dynamic
+```
+
+`primary`、`fixed`、`dynamic` 分别对应 DeepSeek 单独执行、固定委派和负载感知分流。先用 `shadow` 查看额外委派建议，再通过本机配置或 `--mode dynamic` 对少量作业启用。修改为 `fixed` 或 `primary` 即可切回。控制器优先使用同次调用可关联的两段排队时间。如果网关不返回请求级 `queue_time_ms`，控制器和回放报告会把本机等待明确标为代理指标。
+
+试点使用同一到达序列、固定模型配置和脱敏工作负载。先单独测两套模型的 1、2、4、8、16 并发及开放到达率拐点，从稳定档确定 `queue_target_ms`。真实试点按档预热并做三次稳态复测，核对人工盲评、有效交付吞吐、p95/p99、超时、实际用量以及共享 GPU 时的共置影响。仓库样本用于冒烟和自动验收，真实性能结论以实测报告为准。

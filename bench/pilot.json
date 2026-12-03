@@ -1,0 +1,20 @@
+{
+  "cases": [
+    {
+      "id": "service-summary",
+      "input": "sample.md",
+      "kind": "summary",
+      "bucket": "short",
+      "required": ["SQLite"],
+      "forbidden": ["Redis"]
+    },
+    {
+      "id": "service-extract",
+      "input": "sample.md",
+      "kind": "extract",
+      "bucket": "sectioned",
+      "chunk_chars": 230,
+      "required": ["SQLite", "三次"]
+    }
+  ]
+}
