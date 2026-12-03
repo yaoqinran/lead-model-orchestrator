@@ -114,7 +114,7 @@ export class IsolatedWorkspace {
     const root = await gitRoot(cwd, signal)
     const head = (await git(root, ['rev-parse', '--verify', 'HEAD'], signal)).toString().trim()
     if (!/^[a-f0-9]{40,64}$/.test(head)) throw new Error('LMO_GIT_HEAD')
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-lmo-worker-'))
+    const directory = await realpath(await mkdtemp(join(tmpdir(), 'dsh-lmo-worker-')))
     const files = new Map<string, Snapshot>()
     try {
       for (const path of paths) {
