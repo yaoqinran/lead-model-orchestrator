@@ -25,6 +25,24 @@ uv run --locked lmo run bench/sample.md --kind extract --chunk-chars 230
 
 对于网关已验证支持这些选项的 Qwen 实例，可以在本机配置使用 `enable_thinking: false` 和 `json_mode: true`，让短结构化任务直接输出 JSON。选项按实例配置。
 
+## 现场验证
+
+已完成本机配置后，使用下列命令观察一次真实委派。交互终端默认显示进度，`--progress` 可以显式开启。
+
+```powershell
+uv run --locked lmo run bench/sample.md --kind extract --chunk-chars 230 --mode fixed --progress
+```
+
+终端会显示作业 ID、规划、直接执行、委派排队和实际模型、校验、重试或接管，以及 DeepSeek 终审。短任务可能由主模型直接完成，此时进度会显示计划委派 0 段。看到次模型对应的任务通过校验，并且末尾 JSON 的 `accepted` 为 `true`、`metering.secondary` 有实际调用记录，就验证了协作链路。另一窗口可用 `uv run --locked lmo status <run_id>` 复查已入队任务的状态。进度走 stderr，最终 JSON 走 stdout。用 `--no-progress` 关闭实时日志。
+
+用同一批样本对比 DeepSeek 单独执行和固定委派。表中的 P95 只统计通过的交付，DeepSeek Token 按各组通过的交付计。完整结果可在 `--report` 指定的 JSON 中查看。
+
+```powershell
+uv run --locked lmo bench bench/pilot.json --modes primary fixed --repeat 1 --warmup 0 --table --report .lmo/compare.json
+```
+
+这组少量样本适合验证流程。性能比较需要扩大样本，并复现实际任务长度和到达率。
+
 ## Codex 接入
 
 为本机服务生成随机令牌。用从同一个 PowerShell 会话启动的 Codex CLI 继承该令牌，或通过你的本机环境变量管理方式向 Codex 提供同一令牌。
@@ -39,6 +57,8 @@ uv run --locked lmo serve
 ```
 
 启动后在已信任的项目中用 `codex mcp list` 检查 `lmo`。提供 `prepare` 返回的作业 ID 和输入引用，让 Codex 使用 `master-orchestrator` Skill，先查询容量，再派发任务并核对结果。用 `.\scripts\sync-codex.ps1 restore` 恢复接入前的项目配置。MCP 只绑定 `127.0.0.1`。若要让 Codex 自身使用内网 DeepSeek，模型提供方需要兼容 Codex 的 Responses 流程，须在实际客户端单独验收。
+
+使用带会话界面的 MCP 客户端时，可以要求它「在派发后和状态变化时简报子任务 ID、状态和实际模型，最后汇报终审结果」。工具卡片和中间消息的显示方式由客户端决定。
 
 ## 任务契约与运行中断
 

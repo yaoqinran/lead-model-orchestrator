@@ -8,7 +8,8 @@ from conftest import json_reply, mocked_gateway
 from starlette.testclient import TestClient
 from test_tasks import task
 
-from lmo.bench import benchmark
+from lmo import cli
+from lmo.bench import benchmark, comparison_table
 from lmo.harness import sync_codex
 from lmo.mcp_server import build_app
 from lmo.orchestrator.service import Service
@@ -127,8 +128,42 @@ def test_cli_workflow_and_replay(settings):
             report = await benchmark(service, me, args)
             assert all(item["passed"] == 1 for item in report["stats"].values())
             assert report["stats"]["primary"]["primary_backend_queue_p95_ms"] is None
+            table = comparison_table(report)
+            assert "Worker attempts" in table and "fixed" in table and "1/1" in table
 
     asyncio.run(go())
+
+
+def test_cli_live_progress_keeps_final_json_on_stdout(settings, tmp_path, monkeypatch, capsys):
+    source = tmp_path / "sample.md"
+    source.write_text("SQLite " + "x" * 185 + "\nSQLite " + "y" * 20, encoding="utf-8")
+    args = cli.parser().parse_args(
+        ["run", str(source), "--kind", "extract", "--chunk-chars", "200", "--progress", "--structured-plan"]
+    )
+
+    async def gateway_handler(request):
+        data = json.loads(request.content)
+        user = json.loads(data["messages"][-1]["content"])
+        if data["model"] == settings.primary.model and "schema" in user:
+            await asyncio.sleep(0.6)
+        return flow_handler(request)
+
+    async def go():
+        gateway = await mocked_gateway(gateway_handler)
+        monkeypatch.setattr(cli, "Gateway", lambda: gateway)
+        monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+        return await cli.execute(args)
+
+    assert asyncio.run(go()) == 0
+    result = capsys.readouterr()
+    report = json.loads(result.out)
+    assert report["accepted"] and report["metering"]["secondary"]
+    assert "作业 " + report["run_id"] in result.err
+    assert "part-0 排队中" in result.err and f"part-0 已通过校验 · {settings.workers[0].model}" in result.err
+    assert f"part-1 由 {settings.primary.model} 直接执行" in result.err
+    assert result.err.index("part-0 已通过校验") < result.err.index("part-1 已通过主模型结果校验")
+    assert "正在终审" in result.err and "验收通过" in result.err
+    assert cli.console_progress(False) is None
 
 
 def test_real_gateway_adapter_never_substitutes_mock(settings):

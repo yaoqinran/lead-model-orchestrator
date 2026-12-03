@@ -171,6 +171,35 @@ def per_delivery(records, key):
     return {name: value / len(records) if value is not None else None for name, value in usage.items()}
 
 
+def comparison_table(report):
+    rows = [("Mode", "Passed", "P95 (ms)", "Pass/min", "DeepSeek tokens/pass", "Worker attempts")]
+    for mode, stat in report["stats"].items():
+        usage = stat["primary_usage_per_passed"] or {}
+        input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
+        tokens = f"{input_tokens + output_tokens:.1f}" if None not in (input_tokens, output_tokens) else "n/a"
+        p95 = stat["p95_ms_passed"]
+        attempts = sum(row["delegated_attempts"] for row in report["deliveries"] if row["mode"] == mode)
+        rows.append(
+            (
+                mode,
+                f"{stat['passed']}/{stat['count']}",
+                f"{p95:.0f}" if p95 is not None else "n/a",
+                f"{stat['passed_per_minute']:.1f}",
+                tokens,
+                str(attempts),
+            )
+        )
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    heading, *body = rows
+    return "\n".join(
+        [
+            "  ".join(label.ljust(width) for label, width in zip(heading, widths, strict=True)),
+            "  ".join("-" * width for width in widths),
+        ]
+        + ["  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)) for row in body]
+    )
+
+
 async def benchmark_model(settings, gateway, args):
     model = next((m for m in [settings.primary, *settings.workers] if m.name == args.instance), None)
     if model is None:

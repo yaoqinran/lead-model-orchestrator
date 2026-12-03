@@ -5,6 +5,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from time import perf_counter
 
 from pydantic import ValidationError
 from uvicorn import Config, Server
@@ -21,6 +22,17 @@ from lmo.providers.openai import Gateway
 
 def emit(data):
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def console_progress(enabled: bool | None):
+    if enabled is False or (enabled is None and not sys.stderr.isatty()):
+        return None
+    started = perf_counter()
+
+    def show(message: str):
+        print(f"[{perf_counter() - started:6.1f}s] {message}", file=sys.stderr, flush=True)
+
+    return show
 
 
 def parser():
@@ -43,6 +55,11 @@ def parser():
                 action="store_true",
                 help="Plan with structured JSON when native function calls are unavailable.",
             )
+            command.add_argument(
+                "--progress",
+                action=argparse.BooleanOptionalAction,
+                help="Show live progress on stderr. Defaults to on for interactive terminals.",
+            )
     status = commands.add_parser("status")
     status.add_argument("run_id")
     sync = commands.add_parser("codex")
@@ -63,6 +80,7 @@ def parser():
     bench.add_argument("--seconds", type=int, default=180)
     bench.add_argument("--structured-plan", action="store_true")
     bench.add_argument("--report", type=Path)
+    bench.add_argument("--table", action="store_true", help="Print a comparison table instead of JSON.")
     model = commands.add_parser("bench-model", help="Measure a single model at a specific load.")
     model.add_argument("instance")
     model.add_argument("input", type=Path)
@@ -106,7 +124,7 @@ async def execute(args):
             emit([result.model_dump(mode="json") for result in service.get_task_result(who, args.run_id)])
             return 0
         if args.command == "bench":
-            from lmo.bench import benchmark
+            from lmo.bench import benchmark, comparison_table
 
             report = await benchmark(service, who, args)
             if args.report:
@@ -114,7 +132,10 @@ async def execute(args):
                 args.report.write_text(
                     json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
-            emit(report)
+            if args.table:
+                print(comparison_table(report))
+            else:
+                emit(report)
             return 0 if report["deliveries"] else 1
         chunks = document_chunks(args.input, settings, args.chunk_chars)
         if args.command == "prepare":
@@ -124,7 +145,9 @@ async def execute(args):
         if not 1 <= args.seconds <= 3600:
             raise LMOError("INVALID_DEADLINE", "seconds must be between 1 and 3600")
         async with service.workers():
-            report = await Workflow(service, who, args.mode, not args.structured_plan).run(
+            report = await Workflow(
+                service, who, args.mode, not args.structured_plan, progress=console_progress(args.progress)
+            ).run(
                 chunks,
                 args.kind,
                 args.seconds,
