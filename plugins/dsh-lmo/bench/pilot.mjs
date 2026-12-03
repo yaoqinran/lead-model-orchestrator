@@ -44,8 +44,8 @@ async function run(mode, sample) {
       answer = event.text
       finished = event.reason?.kind === 'completed'
     }
-    if (event.name === 'lmo_dispatch' && /tool/.test(event.type)) workerDispatches++
-    if (event.type !== 'text' && event.type !== 'thinking' && /\b429\b|\bRATE_LIMIT\b/.test(line)) rateLimits++
+    if (event.type === 'tool_call' && event.tool === 'lmo_dispatch') workerDispatches++
+    if (/\b429\b|\bRATE_LIMIT\b/.test(JSON.stringify(event.error ?? event.reason ?? null))) rateLimits++
   }
   const code = await exit
   const normalized = answer?.replace(/[\s`]/g, '').replaceAll('，', ',')
