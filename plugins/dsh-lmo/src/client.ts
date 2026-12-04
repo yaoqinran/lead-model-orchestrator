@@ -1,4 +1,4 @@
-import { CODE_TIMEOUT_MINUTES, PROTOCOL } from './config.ts'
+import { CODE_TIMEOUT_MINUTES, PRIMARY_MAX_TOKENS, PROTOCOL } from './config.ts'
 
 const API = '/plugins/lmo/api'
 const box = { border: '1px solid var(--dsw-alias-border, #64748b66)', borderRadius: 10, padding: 12, margin: '8px 0' }
@@ -50,6 +50,7 @@ window.__ModuleLoader__.load({
       const [parallel, setParallel] = useState(2)
       const [adaptive, setAdaptive] = useState(true)
       const [codeTimeoutMinutes, setCodeTimeoutMinutes] = useState(CODE_TIMEOUT_MINUTES)
+      const [primaryMaxTokens, setPrimaryMaxTokens] = useState(PRIMARY_MAX_TOKENS)
       const [knownKeys, setKnownKeys] = useState({})
       const [imports, setImports] = useState([])
       const [selectedImport, selectImport] = useState('')
@@ -69,6 +70,7 @@ window.__ModuleLoader__.load({
             setParallel(view.pool.parallel)
             setAdaptive(view.pool.adaptive !== false)
             setCodeTimeoutMinutes(view.pool.codeTimeoutMinutes ?? CODE_TIMEOUT_MINUTES)
+            setPrimaryMaxTokens(view.pool.primaryMaxTokens ?? PRIMARY_MAX_TOKENS)
             setKnownKeys(Object.fromEntries(view.pool.endpoints.map((row: any) => [
               row.id, view.credentials[row.id] ? row.baseURL : null,
             ])))
@@ -127,7 +129,8 @@ window.__ModuleLoader__.load({
           const { master, ...primary } = models.find((row: any) => row.master) ?? {}
           const workers = models.filter((row: any) => !row.master).map(({ master, ...row }: any) => row)
           const keys = Object.fromEntries(endpoints.filter((row: any) => row.key).map((row: any) => [row.id, row.key]))
-          const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel, adaptive, codeTimeoutMinutes }
+          const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel,
+            adaptive, codeTimeoutMinutes, primaryMaxTokens }
           const result = await api('save', { data: { pool, keys } })
           setKnownKeys(Object.fromEntries(result.pool.endpoints.map((row: any) => [row.id, row.baseURL])))
           setEndpoints((rows: any[]) => rows.map(row => ({ ...row, key: '' })))
@@ -218,11 +221,15 @@ window.__ModuleLoader__.load({
             input(t('次模型代码任务最长时间（分钟）', 'Worker code task time limit (minutes)'),
               { type: 'number', min: 3, max: 60, step: 1, value: codeTimeoutMinutes,
                 onChange: (e: any) => setCodeTimeoutMinutes(Number(e.target.value)) }),
+            input(t('主模型单次输出上限（Token）', 'Primary output limit (tokens)'),
+              { type: 'number', min: 1024, max: 32768, step: 1, value: primaryMaxTokens,
+                onChange: (e: any) => setPrimaryMaxTokens(Number(e.target.value)) }),
             h('label', null, h('input', { type: 'checkbox', checked: adaptive,
               onChange: (e: any) => setAdaptive(e.target.checked) }), ' ', t('自适应调度', 'Adaptive scheduling')),
             h('button', { type: 'button', style: accent, onClick: () => void save(),
               disabled: !!busy || loading || models.length < 2 || models.some((row: any) => !row.id)
-                || !Number.isInteger(codeTimeoutMinutes) || codeTimeoutMinutes < 3 || codeTimeoutMinutes > 60 },
+                || !Number.isInteger(codeTimeoutMinutes) || codeTimeoutMinutes < 3 || codeTimeoutMinutes > 60
+                || !Number.isInteger(primaryMaxTokens) || primaryMaxTokens < 1024 || primaryMaxTokens > 32768 },
               busy === 'save' ? t('检查连接中…', 'Checking connection…') : t('测试并保存', 'Test and save'))),
           message && h('p', { role: 'status' }, message),
           error && h('p', { role: 'alert' }, ({

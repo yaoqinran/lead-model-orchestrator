@@ -25,8 +25,11 @@ export const Config = z.object({
 const NON_MUTATION = /(?:只用主模型|仅用主模型|不要委派|do not delegate|primary model only)/i
 const FORCE_DELEGATION = /(?:这轮用次模型|使用次模型|use (?:the )?secondary model)/i
 const PREVIEW_ONLY = /(?:只|仅)(?:做|需)?(?:预览|审查)|请勿(?:应用|写回)|不要(?:应用|写回)|preview only|do not apply/i
-const CAPTAIN = 'You are LMO’s only lead model. Answer simple turns directly. Use lmo_dispatch only for independent '
-  + 'facts, analysis, review, or tasks you can validate. Keep straightforward tasks direct if dispatch and review would take as much work. '
+const CAPTAIN = 'You are LMO’s only lead model. Answer simple turns directly. '
+  + 'For long work, take the next concrete tool or delivery step as soon as the requirements are clear. '
+  + 'Use actual checks to resolve uncertainty and keep reasoning focused so the response has room for the deliverable. '
+  + 'Use lmo_dispatch only for independent facts, analysis, review, or tasks you can validate. '
+  + 'Keep straightforward tasks direct if dispatch and review would take as much work. '
   + 'Delegate one substantial, verifiable deliverable rather than several small fragments. Pass minimal authorized material and acceptance criteria. '
   + 'Check any example answers or test expectations you are about to include in a delegated task. '
   + 'Prefer one batch with concrete deliverables. If you can work independently, dispatch and later collect all needed IDs in one waiting call. '

@@ -6,7 +6,9 @@ export const PROTOCOL = 'openai-completions'
 export type Model = { id: string; endpoint: string; contextWindow: number }
 export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string }
 export const CODE_TIMEOUT_MINUTES = 15
-export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean; codeTimeoutMinutes: number }
+export const PRIMARY_MAX_TOKENS = 16_384
+export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean
+  codeTimeoutMinutes: number; primaryMaxTokens: number }
 
 export function asObject(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected an object')
@@ -77,7 +79,11 @@ export function parsePool(input: unknown): Pool {
   if (typeof codeTimeoutMinutes !== 'number' || !Number.isInteger(codeTimeoutMinutes) || codeTimeoutMinutes < 3 || codeTimeoutMinutes > 60) {
     throw new Error('Invalid code task timeout. Use 3 to 60 minutes.')
   }
-  return { endpoints, primary, workers, parallel, adaptive, codeTimeoutMinutes }
+  const primaryMaxTokens = value.primaryMaxTokens ?? PRIMARY_MAX_TOKENS
+  if (typeof primaryMaxTokens !== 'number' || !Number.isInteger(primaryMaxTokens) || primaryMaxTokens < 1024 || primaryMaxTokens > 32_768) {
+    throw new Error('Invalid primary output token limit. Use 1024 to 32768.')
+  }
+  return { endpoints, primary, workers, parallel, adaptive, codeTimeoutMinutes, primaryMaxTokens }
 }
 
 export function importableProvider(id: string, displayName: string, value: unknown) {

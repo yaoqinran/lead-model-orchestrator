@@ -44,7 +44,7 @@ export class LeadRoute extends LlmAdapter {
   private describe(provider: string, model: string, pool?: Pool) {
     if (!pool || provider !== ROUTE || model !== MODEL) throw new LlmError('Configure LMO in Models settings first', 'INVALID_CONFIG')
     return { provider, id: model, name: 'LMO', context: { contextWindow: pool.primary.contextWindow },
-      defaultMaxTokens: 8192, inputModalities: ['text'] }
+      defaultMaxTokens: Math.min(pool.primaryMaxTokens, pool.primary.contextWindow), inputModalities: ['text'] }
   }
   async prepareCall(provider: string, model: string) {
     const pool = this.pool()
@@ -63,7 +63,8 @@ export class LeadRoute extends LlmAdapter {
       name: entry.name, description: entry.description, parameters: entry.parameters,
     } }))
     const payload = {
-      model: pool.primary.id, messages, max_tokens: options.maxTokens ?? 8192,
+      model: pool.primary.id, messages,
+      max_tokens: Math.min(options.maxTokens ?? pool.primaryMaxTokens, pool.primaryMaxTokens, pool.primary.contextWindow),
       ...(tools?.length ? { tools } : {}), ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
       ...(options.stop?.length ? { stop: options.stop } : {}),
     }
