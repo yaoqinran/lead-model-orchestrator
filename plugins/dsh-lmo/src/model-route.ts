@@ -1,5 +1,5 @@
 import { MODEL, ROUTE, type Endpoint, type Pool } from './config.ts'
-import { Gateway, GatewayError, modelIdFrom, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
+import { Gateway, GatewayError, leadStreamBudget, modelIdFrom, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
 import { fromHarness } from './host-sdk.ts'
 
 const { LlmAdapter, LlmError, resolveRetryPolicy } = await fromHarness('@deepseek-ai/dsh-llm')
@@ -67,14 +67,15 @@ export class LeadRoute extends LlmAdapter {
       ...(tools?.length ? { tools } : {}), ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
       ...(options.stop?.length ? { stop: options.stop } : {}),
     }
-    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000)
+    const budget = leadStreamBudget(options.signal)
     let stop = 'stop'
     let usage
     let responseModel = pool.primary.id
     let nextIndex = 0
     const blocks = new Map<string, { index: number; type: string; text: string; id?: string; name?: string }>()
     try {
-      for await (const packet of this.gateway.stream(endpoint, payload, signal)) {
+      for await (const packet of this.gateway.stream(endpoint, payload, budget.signal)) {
+        budget.progress()
         responseModel = modelIdFrom(packet.model) ?? responseModel
         usage = usageFrom(packet.usage) ?? usage
         const choice = packet.choices?.[0]
@@ -123,15 +124,18 @@ export class LeadRoute extends LlmAdapter {
         this.onRateLimit(endpoint, error.retryAfter)
       }
       if (blocks.size) {
-        throw new LlmError('LMO primary stream stopped after output began', 'LMO_STREAM_INTERRUPTED')
+        const cause = budget.timedOut() ? 'TIMEOUT' : error instanceof GatewayError ? error.code : 'TRANSPORT'
+        throw new LlmError(`LMO primary stream stopped after output began (${cause})`, 'LMO_STREAM_INTERRUPTED')
       }
-      if (signal.aborted) throw new LlmError('LMO primary model reached its time limit', 'TIMEOUT')
+      if (budget.timedOut()) throw new LlmError('LMO primary stream timed out before output began', 'TIMEOUT')
       if (error instanceof GatewayError) {
         throw new LlmError('LMO primary model: ' + error.message, error.code, {
           ...(error.status ? { status: error.status } : {}), ...(error.retryAfter ? { providerRetryAfterMs: error.retryAfter } : {}),
         })
       }
       throw new LlmError('LMO primary stream could not be read', 'TRANSPORT')
+    } finally {
+      budget.close()
     }
   }
 }

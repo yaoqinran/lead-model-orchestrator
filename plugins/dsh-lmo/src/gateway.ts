@@ -18,6 +18,24 @@ export class GatewayError extends Error {
   get retryable() { return ['RATE_LIMIT', 'UPSTREAM', 'TRANSPORT', 'TIMEOUT', 'OUTPUT_TRUNCATED', 'OUTPUT_FORMAT'].includes(this.code) }
 }
 
+// Slow reasoning can still be healthy. Measure inactivity separately from total request time.
+export function leadStreamBudget(parent?: AbortSignal, idleMs = 120_000, totalMs = 900_000) {
+  const idle = new AbortController()
+  const total = AbortSignal.timeout(totalMs)
+  const signal = AbortSignal.any(parent ? [parent, idle.signal, total] : [idle.signal, total])
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const close = () => clearTimeout(timer)
+  const progress = () => {
+    close()
+    if (!signal.aborted) {
+      timer = setTimeout(() => idle.abort(new DOMException('No stream data received', 'TimeoutError')), idleMs)
+      timer.unref()
+    }
+  }
+  progress()
+  return { signal, progress, close, timedOut: () => idle.signal.aborted || total.aborted }
+}
+
 export class Gateway {
   constructor(private readonly credential: Credentials, private readonly fetcher: typeof fetch = fetch) {}
 

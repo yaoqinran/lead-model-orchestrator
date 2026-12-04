@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { importableProvider, parsePool, PROTOCOL } from '../src/config.ts'
-import { Gateway, usageFrom } from '../src/gateway.ts'
+import { Gateway, leadStreamBudget, usageFrom } from '../src/gateway.ts'
 import { meterWorkerCalls } from '../src/metering.ts'
 import { Tasks } from '../src/tasks.ts'
 import { Scheduling } from '../src/scheduling.ts'
@@ -91,6 +91,34 @@ test('converts fragmented OpenAI SSE while preserving terminal usage packets', a
   for await (const event of gateway.stream(pool.endpoints[0], {}, AbortSignal.timeout(3000))) events.push(event)
   assert.equal(events[0].choices[0].delta.content, 'OK')
   assert.equal(events[1].usage.completion_tokens, 2)
+})
+
+test('lead stream can exceed its idle window while progressing and stops after a stall', async () => {
+  const budget = leadStreamBudget(undefined, 200, 3000)
+  try {
+    for (let i = 0; i < 3; i++) {
+      await delay(90, undefined, { signal: budget.signal })
+      budget.progress()
+    }
+    assert.equal(budget.signal.aborted, false)
+    await assert.rejects(delay(500, undefined, { signal: budget.signal }), { name: 'AbortError' })
+    assert.equal(budget.timedOut(), true)
+  } finally { budget.close() }
+})
+
+test('lead stream keeps its overall deadline and respects turn cancellation', async () => {
+  const budget = leadStreamBudget(undefined, 500, 140)
+  const owner = new AbortController()
+  const cancelled = leadStreamBudget(owner.signal)
+  try {
+    await delay(70)
+    budget.progress()
+    await assert.rejects(delay(500, undefined, { signal: budget.signal }), { name: 'AbortError' })
+    assert.equal(budget.timedOut(), true)
+    owner.abort()
+    assert.equal(cancelled.signal.aborted, true)
+    assert.equal(cancelled.timedOut(), false)
+  } finally { budget.close(); cancelled.close() }
 })
 
 test('queues real worker attempts, retries bounded transient failures and persists activity', async () => {
