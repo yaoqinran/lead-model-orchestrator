@@ -5,9 +5,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Gateway, GatewayError, usageFrom } from './gateway.ts'
 import { IsolatedWorkspace, codeAgent, projectPath, type Patch } from './workspace.ts'
 import { type Endpoint, type Model, type Pool } from './config.ts'
+import type { WriteGrant } from './write-grant.ts'
 
 export type Job = { kind: 'analysis' | 'code'; objective: string; input?: string; paths?: string[] }
-export type Turn = { session: string; turn: number; signal: AbortSignal; cwd?: string; write: boolean; include: Set<string> }
+export type Turn = { session: string; turn: number; signal: AbortSignal; cwd?: string; grant?: WriteGrant; include: Set<string> }
 export type Status = 'queued' | 'running' | 'retrying' | 'succeeded' | 'failed' | 'cancelled' | 'expired' | 'interrupted'
 export type Activity = {
   id: string; session: string; call: string; turn: number; kind: Job['kind']; status: Status; phase?: 'review' | 'applied' | 'takeover'
@@ -61,7 +62,7 @@ export class Tasks {
         throw new Error('LMO_INPUT_LIMIT')
       }
       if (job.kind === 'code') {
-        if (!owner.write || !owner.cwd) throw new Error('LMO_WRITE_AUTHORIZATION_REQUIRED')
+        if (!owner.cwd) throw new Error('LMO_WORKSPACE_REQUIRED')
         if (!Array.isArray(job.paths) || !job.paths.length || job.paths.length > 12) throw new Error('LMO_FILE_LIMIT')
         job.paths.forEach(projectPath)
       }
@@ -85,7 +86,10 @@ export class Tasks {
     if (!ids.length || ids.length > 6) throw new Error('LMO_TASK_LIMIT')
     return [...new Set(ids)].map(id => {
       const entry = this.entries.get(id)
-      if (!entry || entry.session !== owner.session || entry.turn !== owner.turn) throw new Error('LMO_TASK_NOT_FOUND')
+      const priorPatch = entry && entry.turn < owner.turn && entry.status === 'succeeded' && entry.phase === 'review'
+      if (!entry || entry.session !== owner.session || (entry.turn !== owner.turn && !priorPatch)) {
+        throw new Error('LMO_TASK_NOT_FOUND')
+      }
       return entry
     })
   }

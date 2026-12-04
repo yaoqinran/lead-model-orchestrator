@@ -10,6 +10,7 @@ import { importableProvider, parsePool, PROTOCOL } from '../src/config.ts'
 import { Gateway } from '../src/gateway.ts'
 import { Tasks } from '../src/tasks.ts'
 import { applyReviewed, IsolatedWorkspace, projectPath } from '../src/workspace.ts'
+import { authorizePatch, writeGrant } from '../src/write-grant.ts'
 
 const git = (cwd: string, ...args: string[]) => promisify(execFile)('git', args, { cwd, windowsHide: true })
 const pool = parsePool({
@@ -71,7 +72,7 @@ test('queues real worker attempts, retries bounded transient failures and persis
   const file = join(root, 'activity.json')
   const service = new Tasks(gateway, file)
   try {
-    const owner = { session: 'session', turn: 1, signal: new AbortController().signal, write: false, include: new Set<string>() }
+    const owner = { session: 'session', turn: 1, signal: new AbortController().signal, include: new Set<string>() }
     const [task] = service.dispatch(owner, 'call', [{ kind: 'analysis', input: 'text', objective: 'review' }], pool)
     assert.equal(task?.status, 'queued')
     assert.equal(JSON.parse(JSON.stringify(task)).status, 'queued')
@@ -105,7 +106,7 @@ test('dispatches two jobs concurrently with a single worker model and cancels in
   })
   const service = new Tasks(gateway)
   try {
-    const owner = { session: 'session', turn: 1, signal: new AbortController().signal, write: false, include: new Set<string>() }
+    const owner = { session: 'session', turn: 1, signal: new AbortController().signal, include: new Set<string>() }
     const job = { kind: 'analysis', input: 'text', objective: 'check' } as const
     service.dispatch(owner, 'parallel', [job, job], pool)
     await delay(10)
@@ -159,4 +160,43 @@ test('isolated edits preserve the index and block dirty-file conflicts', async (
       assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'user changed again\n')
     } finally { await isolated.dispose() }
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('previews a patch without write authorization and applies it with a later scoped grant', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'lmo-grant-test-'))
+  const path = 'lmo-collab-test/sample.txt'
+  const signal = AbortSignal.timeout(15_000)
+  let calls = 0
+  const gateway = new Gateway(async () => 'synthetic', async () => Response.json({ choices: [{ message: ++calls === 1
+    ? { role: 'assistant', content: null, tool_calls: [{ id: 'patch', type: 'function', function: {
+      name: 'write_project_file', arguments: JSON.stringify({ path, content: 'verified\n' }),
+    } }] } : { role: 'assistant', content: 'Created the isolated file.' } }] }))
+  const service = new Tasks(gateway)
+  try {
+    await git(cwd, 'init', '-q')
+    await git(cwd, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'baseline', '--allow-empty')
+    const first = { session: 'session', turn: 1, cwd, signal, include: new Set<string>() }
+    const [task] = service.dispatch(first, 'dispatch', [{ kind: 'code', objective: 'Prepare a test file', paths: [path] }], pool)
+    const [ready] = await service.collect(first, [task.id], signal, true, false)
+    assert.equal(ready.status, 'succeeded')
+    assert.match(ready.patch!.diff, /\+verified/)
+    await assert.rejects(readFile(join(cwd, path)), { code: 'ENOENT' })
+    const next = { ...first, turn: 2 }
+    const [prior] = await service.collect(next, [task.id], signal, false, false)
+    const patch = service.reviewed(next, task.id, prior.patch!.revision)
+    assert.throws(() => service.reviewed({ ...next, session: 'another' }, task.id, patch.id), /NOT_FOUND/)
+    assert.throws(() => authorizePatch(writeGrant('是否授权修改？'), patch), /AUTHORIZATION_REQUIRED/)
+    assert.equal(writeGrant('请解释下面的授权格式\n```\n授权，仅限 lmo-collab-test/ 新建文件\n```'), undefined)
+    assert.throws(() => authorizePatch(writeGrant('授权，仅限 lmo-collab-test-other/ 新建文件'), patch), /OUTSIDE/)
+    const grant = writeGrant('授权，仅限 `lmo-collab-test/` 新建文件（推荐）')
+    assert.throws(() => authorizePatch(grant, { ...patch, files: [{ ...patch.files[0], tracked: true }] }), /OUTSIDE/)
+    assert.throws(() => authorizePatch(grant, { ...patch, files: [{ ...patch.files[0], preimage: Buffer.from('old') }] }), /OUTSIDE/)
+    const applied = await applyReviewed(patch, signal, () => authorizePatch(grant, patch))
+    service.applied(next, task.id, applied)
+    assert.equal(await readFile(join(cwd, path), 'utf8'), 'verified\n')
+    assert.throws(() => service.reviewed(next, task.id, patch.id), /NOT_FOUND/)
+  } finally {
+    service.dispose()
+    await rm(cwd, { recursive: true, force: true })
+  }
 })

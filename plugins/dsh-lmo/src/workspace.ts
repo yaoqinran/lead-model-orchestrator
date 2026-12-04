@@ -11,7 +11,7 @@ const MAX_FILE = 256_000
 const MAX_FILES = 12
 const accessLocks = new Map<string, Promise<unknown>>()
 type Bytes = Buffer | null
-type Snapshot = { path: string; baseline: Bytes; preimage: Bytes; edit: Bytes }
+type Snapshot = { path: string; tracked: boolean; baseline: Bytes; preimage: Bytes; edit: Bytes }
 export type Patch = { root: string; head: string; id: string; diff: string; files: Snapshot[] }
 
 export function projectPath(input: unknown): string {
@@ -122,7 +122,7 @@ export class IsolatedWorkspace {
         const [committed, preimage] = await Promise.all([atCommit(root, head, path, signal), snapshot(root, path)])
         if (!matchingCheckout(committed, preimage) && !include.has(path)) throw new Error(`LMO_DIRTY_FILE: ${path}`)
         const baseline = include.has(path) ? preimage : committed
-        files.set(path, { path, baseline, preimage, edit: baseline })
+        files.set(path, { path, tracked: committed !== null, baseline, preimage, edit: baseline })
         if (baseline) {
           for (const tree of ['before', 'after']) {
             const target = join(directory, tree, path)
