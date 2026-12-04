@@ -21,8 +21,8 @@ const active = new Set<Status>(['queued', 'running', 'retrying'])
 const routeKey = (model: Model, pool: Pool) => `${endpointOf(model, pool).baseURL}/${model.id}`
 const endpointOf = (model: Model, pool: Pool): Endpoint => pool.endpoints.find(entry => entry.id === model.endpoint)!
 
-function validInlineFix(request: string, output: string) {
-  if (!/\bFIXED_CODE\s*:/i.test(request) || !/一行|单行|one[- ]line|single[- ]line/i.test(request)) return true
+function validInlineFix(objective: string, material: string, output: string) {
+  if (!/\bFIXED_CODE\b/i.test(objective) || !/一行|单行|one[- ]line|single[- ]line/i.test(`${objective}\n${material}`)) return true
   const last = output.trimEnd().split(/\r?\n/).at(-1)
   const code = /^\s*FIXED_CODE:\s*(.+)/i.exec(last ?? '')?.[1]
   if (!code || code.startsWith('```')) return false
@@ -285,7 +285,7 @@ export class Tasks {
           throw new GatewayError('OUTPUT_TRUNCATED')
         }
         if (!response.message.content?.trim()) throw new GatewayError('BAD_OUTPUT')
-        if (!validInlineFix(`${entry.job.objective}\n${entry.job.input}`, response.message.content)) {
+        if (!validInlineFix(entry.job.objective, entry.job.input!, response.message.content)) {
           throw new GatewayError('OUTPUT_FORMAT')
         }
         entry.output = response.message.content
