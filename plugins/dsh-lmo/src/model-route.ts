@@ -33,7 +33,10 @@ export class LeadRoute extends LlmAdapter {
     private readonly measured: (usage: unknown) => void = () => {}) { super() }
 
   providerInfo() { return { id: ROUTE, name: 'LMO' } }
-  providerRetryPolicy() { return resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'LMO') }
+  providerRetryPolicy() {
+    return resolveRetryPolicy({ mode: 'normal', maxRetries: 2,
+      retryableCodes: ['UPSTREAM', 'RATE_LIMIT', 'TIMEOUT', 'TRANSPORT'] }, 'LMO')
+  }
   async listModels() { return this.pool() ? [{ provider: ROUTE, id: MODEL, name: 'LMO', inputModalities: ['text'] }] : [] }
   async resolveModel(provider: string, model: string) {
     return this.describe(provider, model, this.pool())
@@ -113,6 +116,9 @@ export class LeadRoute extends LlmAdapter {
       yield { type: 'finish', reason: { kind: stop === 'tool_calls' ? 'tool-calls' : stop === 'length' ? 'max-tokens' : 'stop' } }
     } catch (error) {
       if (options.signal?.aborted) throw options.signal.reason
+      if (blocks.size) {
+        throw new LlmError('LMO primary stream stopped after output began', 'LMO_STREAM_INTERRUPTED')
+      }
       if (signal.aborted) throw new LlmError('LMO primary model reached its time limit', 'TIMEOUT')
       if (error instanceof GatewayError) {
         throw new LlmError('LMO primary model: ' + error.message, error.code, {
