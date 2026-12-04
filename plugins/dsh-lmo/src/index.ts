@@ -26,8 +26,13 @@ const FORCE_DELEGATION = /(?:这轮用次模型|使用次模型|use (?:the )?sec
 const PREVIEW_ONLY = /(?:只|仅)(?:做|需)?(?:预览|审查)|请勿(?:应用|写回)|不要(?:应用|写回)|preview only|do not apply/i
 const CAPTAIN = 'You are LMO’s only lead model. Answer simple turns directly. Use lmo_dispatch only for independent '
   + 'facts, analysis, review, or tasks you can validate. Pass the smallest authorized materials and acceptance criteria. '
+  + 'Check any example answers or test expectations you are about to include in a delegated task. '
   + 'Dispatch returns handles immediately; continue independent work while workers run, then collect and review all needed results. '
+  + 'A succeeded worker result is a draft. Verify claims against the source and independently check edge cases. '
+  + 'If returning code, run appropriate checks using the host tools when available, and report what actually ran. '
+  + 'Never report test success from the worker’s text. In PowerShell use a test file, python -m unittest, or a PowerShell here-string. '
   + 'Code workers edit isolated copies. When the user asks for a change, inspect the patch and apply the exact revision '
+  + 'using individual relative file paths in dispatch, including each test file. Directory paths and globs are unsupported. '
   + 'within the requested scope without asking for a second confirmation. Honor requests for preview only. '
   + 'Use lmo_apply_patch for these patches so the workspace has a recovery snapshot. Report its rollback ID. '
   + 'Run ordinary checks yourself. Use lmo_rollback_patch if the user asks to undo an LMO patch. '
@@ -194,7 +199,7 @@ export function apply(ctx: any, config: any) {
       kind: { type: 'string', required: true, enum: ['analysis', 'code'] },
       objective: { type: 'string', required: true, description: 'Goal and testable acceptance criteria.' },
       input: { type: 'string', description: 'Authorized text for an analysis task.' },
-      paths: { type: 'array', items: { type: 'string' }, description: 'Allowed project-relative files for a code task.' },
+      paths: { type: 'array', items: { type: 'string' }, description: 'List specific project-relative files, including new source and test files. No directory, wildcard or trailing slash.' },
     } } } }, output,
     async execute(args: { tasks: Job[] }, exec: any) {
       await ready

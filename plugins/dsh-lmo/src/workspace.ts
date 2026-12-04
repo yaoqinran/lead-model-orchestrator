@@ -18,7 +18,7 @@ export type Patch = { root: string; head: string | null; id: string; diff: strin
 export function projectPath(input: unknown): string {
   if (typeof input !== 'string' || !input || input.length > 250) throw new Error('LMO_PATH')
   const path = input.replaceAll('\\', '/')
-  if (isAbsolute(path) || /[:\x00-\x1f]/.test(path) || path.split('/').some(part =>
+  if (isAbsolute(path) || /[:<>"|?*\x00-\x1f]/.test(path) || path.split('/').some(part =>
     !part || part === '.' || part === '..' || /[ .]$/.test(part) ||
     /^(\.git(?:$|modules$|config$)|git~\d+$|\.dsh$|\.env(?:\.|$)|.*credentials?\.ya?ml$)/i.test(part) ||
     /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) throw new Error('LMO_PATH')
@@ -57,6 +57,7 @@ async function snapshot(root: string, name: string): Promise<Bytes> {
   const file = await safePath(root, name)
   const stat = await exists(file)
   if (!stat) return null
+  if (stat.isDirectory()) throw new Error(`LMO_EXPECTED_FILE_PATH: ${name}. List individual files, not a directory.`)
   if (!stat.isFile() || stat.size > MAX_FILE) throw new Error('LMO_FILE_LIMIT')
   const bytes = await readFile(file)
   utf8(bytes)

@@ -23,7 +23,7 @@ window.__ModuleLoader__.load({
     const t = (chinese: string, english: string) => zh ? chinese : english
     const label: Record<string, string> = {
       queued: t('排队中', 'Queued'), running: t('执行中', 'Running'), retrying: t('正在重试', 'Retrying'),
-      succeeded: t('已完成', 'Completed'), failed: t('失败', 'Failed'), cancelled: t('已取消', 'Cancelled'),
+      succeeded: t('已产出', 'Produced'), failed: t('失败', 'Failed'), cancelled: t('已取消', 'Cancelled'),
       expired: t('超时', 'Timed out'), interrupted: t('已中断', 'Interrupted'),
     }
     const phase: Record<string, string> = { review: t('等待主模型审查', 'Awaiting lead review'),

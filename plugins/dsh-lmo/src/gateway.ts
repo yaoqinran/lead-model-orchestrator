@@ -15,7 +15,7 @@ export class GatewayError extends Error {
   constructor(readonly code: string, readonly status?: number, readonly retryAfter?: number) {
     super(status ? `${code} (HTTP ${status})` : code)
   }
-  get retryable() { return ['RATE_LIMIT', 'UPSTREAM', 'TRANSPORT', 'TIMEOUT'].includes(this.code) }
+  get retryable() { return ['RATE_LIMIT', 'UPSTREAM', 'TRANSPORT', 'TIMEOUT', 'OUTPUT_TRUNCATED', 'OUTPUT_FORMAT'].includes(this.code) }
 }
 
 export class Gateway {
@@ -56,7 +56,7 @@ export class Gateway {
 
   async complete(endpoint: Endpoint, model: string, messages: WireMessage[], signal: AbortSignal, options: {
     tools?: Tool[]; maxTokens?: number; key?: string; toolChoice?: object; thinking?: boolean
-  } = {}): Promise<{ message: WireMessage; usage?: any }> {
+  } = {}): Promise<{ message: WireMessage; usage?: any; finishReason?: string }> {
     const reply = await this.request(endpoint, '/chat/completions', signal, {
       model, messages, max_tokens: options.maxTokens ?? 1024,
       ...(options.tools?.length ? { tools: options.tools } : {}),
@@ -64,11 +64,12 @@ export class Gateway {
       ...(options.thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: options.thinking } }),
     }, options.key)
     const body = await reply.json()
-    const message = body?.choices?.[0]?.message
+    const choice = body?.choices?.[0]
+    const message = choice?.message
     if (!message || (typeof message.content !== 'string' && !Array.isArray(message.tool_calls))) {
       throw new GatewayError('BAD_OUTPUT')
     }
-    return { message, usage: body.usage }
+    return { message, usage: body.usage, finishReason: choice.finish_reason }
   }
 
   async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string) {

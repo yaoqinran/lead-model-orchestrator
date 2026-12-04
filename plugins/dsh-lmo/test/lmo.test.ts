@@ -117,6 +117,45 @@ test('dispatches two jobs concurrently with a single worker model and cancels in
   } finally { service.dispose() }
 })
 
+test('rejects directory grants with a file-path hint and retries truncated worker output without accepting it', async () => {
+  const budgets: number[] = []
+  const gateway = new Gateway(async () => 'synthetic', async (_url, options) => {
+    budgets.push(JSON.parse(String(options?.body)).max_tokens)
+    return Response.json({ choices: [{ finish_reason: budgets.length === 1 ? 'length' : 'stop',
+      message: { role: 'assistant', content: budgets.length === 1 ? 'Incomplete draft.' : 'Complete draft.' } }] })
+  })
+  const service = new Tasks(gateway)
+  const signal = AbortSignal.timeout(5000)
+  const owner = { session: 'session', turn: 1, cwd: process.cwd(), signal, include: new Set<string>() }
+  try {
+    assert.throws(() => service.dispatch(owner, 'invalid', [{ kind: 'code', objective: 'Review', paths: ['test/'] }], pool),
+      /LMO_EXPECTED_FILE_PATH/)
+    const [task] = service.dispatch(owner, 'analysis', [{ kind: 'analysis', objective: 'Review', input: 'example' }], pool)
+    const [result] = await service.collect(owner, [task.id], signal, true, false)
+    assert.equal(result.output, 'Complete draft.')
+    assert.equal(result.verified, false)
+    assert.equal(result.attempt, 2)
+    assert.deepEqual(budgets, [1536, 4096])
+  } finally { service.dispose() }
+})
+
+test('rejects escaped source newlines in a requested single-line FIXED_CODE result', async () => {
+  let requests = 0
+  const gateway = new Gateway(async () => 'synthetic', async () => Response.json({ choices: [{ message: {
+    role: 'assistant', content: ++requests === 1 ? 'FIXED_CODE: def f():\\n    return 1' : "FIXED_CODE: def f(): return '\\n'",
+  } }] }))
+  const service = new Tasks(gateway)
+  const signal = AbortSignal.timeout(5000)
+  const owner = { session: 'session', turn: 1, signal, include: new Set<string>() }
+  try {
+    const [task] = service.dispatch(owner, 'analysis', [{ kind: 'analysis', objective: 'Use one-line FIXED_CODE:', input: 'example' }], pool)
+    const [result] = await service.collect(owner, [task.id], signal, true, false)
+    assert.equal(result.attempt, 2)
+    assert.equal(result.output, "FIXED_CODE: def f(): return '\\n'")
+    assert.equal(result.verified, false)
+  } finally { service.dispose() }
+})
+
 test('isolated edits preserve the index and block dirty-file conflicts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lmo-git-test-'))
   const storage = join(root, 'recovery')
