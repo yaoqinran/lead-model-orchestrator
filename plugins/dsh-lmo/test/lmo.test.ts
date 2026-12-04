@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile, rm, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -9,8 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { importableProvider, parsePool, PROTOCOL } from '../src/config.ts'
 import { Gateway } from '../src/gateway.ts'
 import { Tasks } from '../src/tasks.ts'
-import { applyReviewed, IsolatedWorkspace, projectPath } from '../src/workspace.ts'
-import { authorizePatch, writeGrant } from '../src/write-grant.ts'
+import { applyReviewed, IsolatedWorkspace, projectPath, rollbackLatest } from '../src/workspace.ts'
 
 const git = (cwd: string, ...args: string[]) => promisify(execFile)('git', args, { cwd, windowsHide: true })
 const pool = parsePool({
@@ -120,6 +119,7 @@ test('dispatches two jobs concurrently with a single worker model and cancels in
 
 test('isolated edits preserve the index and block dirty-file conflicts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lmo-git-test-'))
+  const storage = join(root, 'recovery')
   const signal = AbortSignal.timeout(15_000)
   try {
     await git(root, 'init', '-q')
@@ -132,7 +132,7 @@ test('isolated edits preserve the index and block dirty-file conflicts', async (
     try {
       assert.equal(await converted.action('read_project_file', '{"path":"a.txt"}'), 'initial\n')
       await converted.action('write_project_file', JSON.stringify({ path: 'a.txt', content: 'changed\n' }))
-      await applyReviewed(await converted.finish(signal), signal, () => {})
+      await applyReviewed(await converted.finish(signal), signal, () => {}, storage)
       assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'changed\r\n')
     } finally { await converted.dispose() }
     await writeFile(join(root, 'a.txt'), 'user edit\n')
@@ -149,34 +149,34 @@ test('isolated edits preserve the index and block dirty-file conflicts', async (
       const patch = await isolated.finish(signal)
       assert.match(patch.diff, /\+worker fix/)
       assert.match(patch.diff, /\+new file/)
-      await assert.rejects(applyReviewed(patch, signal, () => { throw new Error('READ_ONLY') }), /READ_ONLY/)
+      await assert.rejects(applyReviewed(patch, signal, () => { throw new Error('READ_ONLY') }, storage), /READ_ONLY/)
       assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'user edit\n')
-      await applyReviewed(patch, signal, () => {})
+      await applyReviewed(patch, signal, () => {}, storage)
       assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'user edit\nworker fix\n')
       assert.equal(await readFile(join(root, 'new.txt'), 'utf8'), 'new file\n')
       assert.equal((await git(root, 'write-tree')).stdout, indexBefore)
       await writeFile(join(root, 'a.txt'), 'user changed again\n')
-      await assert.rejects(applyReviewed(patch, signal, () => {}), /CONFLICT/)
+      await assert.rejects(applyReviewed(patch, signal, () => {}, storage), /CONFLICT/)
       assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'user changed again\n')
     } finally { await isolated.dispose() }
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('previews a patch without write authorization and applies it with a later scoped grant', async () => {
+test('applies in a folder without Git and rolls back from a durable snapshot without overwriting later edits', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'lmo-grant-test-'))
+  const storage = join(cwd, 'recovery')
   const path = 'lmo-collab-test/sample.txt'
   const signal = AbortSignal.timeout(15_000)
   let calls = 0
   const gateway = new Gateway(async () => 'synthetic', async () => Response.json({ choices: [{ message: ++calls === 1
-    ? { role: 'assistant', content: null, tool_calls: [{ id: 'patch', type: 'function', function: {
-      name: 'write_project_file', arguments: JSON.stringify({ path, content: 'verified\n' }),
-    } }] } : { role: 'assistant', content: 'Created the isolated file.' } }] }))
+    ? { role: 'assistant', content: null, tool_calls: [path, 'original.txt'].map((path, index) => ({ id: 'patch' + index,
+      type: 'function', function: { name: 'write_project_file', arguments: JSON.stringify({ path, content: 'verified\n' }) },
+    })) } : { role: 'assistant', content: 'Prepared the isolated changes.' } }] }))
   const service = new Tasks(gateway)
   try {
-    await git(cwd, 'init', '-q')
-    await git(cwd, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'baseline', '--allow-empty')
+    await writeFile(join(cwd, 'original.txt'), 'original\n')
     const first = { session: 'session', turn: 1, cwd, signal, include: new Set<string>() }
-    const [task] = service.dispatch(first, 'dispatch', [{ kind: 'code', objective: 'Prepare a test file', paths: [path] }], pool)
+    const [task] = service.dispatch(first, 'dispatch', [{ kind: 'code', objective: 'Prepare test edits', paths: [path, 'original.txt'] }], pool)
     const [ready] = await service.collect(first, [task.id], signal, true, false)
     assert.equal(ready.status, 'succeeded')
     assert.match(ready.patch!.diff, /\+verified/)
@@ -185,16 +185,29 @@ test('previews a patch without write authorization and applies it with a later s
     const [prior] = await service.collect(next, [task.id], signal, false, false)
     const patch = service.reviewed(next, task.id, prior.patch!.revision)
     assert.throws(() => service.reviewed({ ...next, session: 'another' }, task.id, patch.id), /NOT_FOUND/)
-    assert.throws(() => authorizePatch(writeGrant('是否授权修改？'), patch), /AUTHORIZATION_REQUIRED/)
-    assert.equal(writeGrant('请解释下面的授权格式\n```\n授权，仅限 lmo-collab-test/ 新建文件\n```'), undefined)
-    assert.throws(() => authorizePatch(writeGrant('授权，仅限 lmo-collab-test-other/ 新建文件'), patch), /OUTSIDE/)
-    const grant = writeGrant('授权，仅限 `lmo-collab-test/` 新建文件（推荐）')
-    assert.throws(() => authorizePatch(grant, { ...patch, files: [{ ...patch.files[0], tracked: true }] }), /OUTSIDE/)
-    assert.throws(() => authorizePatch(grant, { ...patch, files: [{ ...patch.files[0], preimage: Buffer.from('old') }] }), /OUTSIDE/)
-    const applied = await applyReviewed(patch, signal, () => authorizePatch(grant, patch))
-    service.applied(next, task.id, applied)
+    assert.equal(patch.head, null)
+    assert.match(patch.diff, /\+verified/)
+    assert.equal(await readFile(join(cwd, 'original.txt'), 'utf8'), 'original\n')
+    const blocked = join(cwd, 'blocked')
+    await writeFile(blocked, 'unavailable')
+    await assert.rejects(applyReviewed(patch, signal, () => {}, blocked))
+    await assert.rejects(readFile(join(cwd, path)), /ENOENT/)
+    const applied = await applyReviewed(patch, signal, () => {}, storage)
+    service.applied(next, task.id, applied.paths, applied.id)
     assert.equal(await readFile(join(cwd, path), 'utf8'), 'verified\n')
     assert.throws(() => service.reviewed(next, task.id, patch.id), /NOT_FOUND/)
+    await assert.rejects(readFile(join(cwd, '.git')), /ENOENT/)
+    service.dispose()
+    await writeFile(join(cwd, 'original.txt'), 'later user edit\n')
+    await assert.rejects(rollbackLatest(patch.root, storage, signal, () => {}, applied.id), /ROLLBACK_CONFLICT/)
+    assert.equal(await readFile(join(cwd, path), 'utf8'), 'verified\n')
+    assert.equal(await readFile(join(cwd, 'original.txt'), 'utf8'), 'later user edit\n')
+    await writeFile(join(cwd, 'original.txt'), 'verified\n')
+    await rollbackLatest(patch.root, storage, signal, () => {})
+    await assert.rejects(readFile(join(cwd, path)), /ENOENT/)
+    await assert.rejects(access(join(cwd, 'lmo-collab-test')), /ENOENT/)
+    assert.equal(await readFile(join(cwd, 'original.txt'), 'utf8'), 'original\n')
+    await assert.rejects(rollbackLatest(patch.root, storage, signal, () => {}, applied.id), /NOT_FOUND/)
   } finally {
     service.dispose()
     await rm(cwd, { recursive: true, force: true })

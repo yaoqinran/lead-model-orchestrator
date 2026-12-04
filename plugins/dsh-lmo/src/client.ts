@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({
       expired: t('超时', 'Timed out'), interrupted: t('已中断', 'Interrupted'),
     }
     const phase: Record<string, string> = { review: t('等待主模型审查', 'Awaiting lead review'),
-      applied: t('补丁已应用', 'Patch applied'), takeover: t('主模型已接管', 'Lead takeover') }
+      applied: t('补丁已应用', 'Patch applied'), reverted: t('补丁已回退', 'Patch reverted'), takeover: t('主模型已接管', 'Lead takeover') }
 
     async function api(action: string, params: { call?: string; data?: unknown; signal?: AbortSignal } = {}) {
       const query = new URLSearchParams({ action, ...(params.call ? { call: params.call } : {}) })
@@ -256,7 +256,9 @@ window.__ModuleLoader__.load({
             row.attempt ? ` · ${t('尝试', 'Attempt')} ${row.attempt}` : '',
             row.elapsedMs === undefined ? '' : ` · ${(row.elapsedMs / 1000).toFixed(1)} s`,
             row.phase ? ' · ' + phase[row.phase] : '', row.error ? ' · ' + row.error : '',
-            row.files?.length ? h('div', null, row.files.join(', ')) : null))))
+            row.files?.length ? h('div', null, row.files.join(', ')) : null,
+            row.rollbackId && row.phase === 'applied' ? h('div', { style: subtle },
+              `${t('回退 ID', 'Rollback ID')} · ${row.rollbackId}`) : null))))
     }
 
     return {

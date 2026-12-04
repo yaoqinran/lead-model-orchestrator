@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
@@ -11,8 +11,9 @@ const MAX_FILE = 256_000
 const MAX_FILES = 12
 const accessLocks = new Map<string, Promise<unknown>>()
 type Bytes = Buffer | null
-type Snapshot = { path: string; tracked: boolean; baseline: Bytes; preimage: Bytes; edit: Bytes }
-export type Patch = { root: string; head: string; id: string; diff: string; files: Snapshot[] }
+type Change = { path: string; preimage: Bytes; edit: Bytes }
+type Snapshot = Change & { baseline: Bytes }
+export type Patch = { root: string; head: string | null; id: string; diff: string; files: Snapshot[] }
 
 export function projectPath(input: unknown): string {
   if (typeof input !== 'string' || !input || input.length > 250) throw new Error('LMO_PATH')
@@ -91,6 +92,15 @@ export async function gitRoot(cwd: string, signal?: AbortSignal) {
   return root
 }
 
+export async function workspaceRoot(cwd: string, signal?: AbortSignal) {
+  const start = await realpath(cwd)
+  for (let path = start; ; path = dirname(path)) {
+    signal?.throwIfAborted()
+    if (await exists(join(path, '.git'))) return { root: await gitRoot(start, signal), git: true }
+    if (dirname(path) === path) return { root: start, git: false }
+  }
+}
+
 async function atCommit(root: string, head: string, path: string, signal: AbortSignal): Promise<Bytes> {
   const entry = (await git(root, ['ls-tree', '-z', head, '--', ':(literal)' + path], signal)).toString()
   if (!entry) return null
@@ -101,8 +111,26 @@ async function atCommit(root: string, head: string, path: string, signal: AbortS
   return bytes
 }
 
+function snapshotDiff(file: Snapshot) {
+  const lines = (bytes: Bytes, prefix: string) => {
+    if (!bytes?.length) return []
+    const text = utf8(bytes)
+    const rows = text.replace(/\n$/, '').split('\n').map(line => prefix + line)
+    if (!text.endsWith('\n')) rows.push('\\ No newline at end of file')
+    return rows
+  }
+  const oldLines = lines(file.baseline, '-')
+  const newLines = lines(file.edit, '+')
+  const header = (rows: string[]) => {
+    const count = rows.filter(row => !row.startsWith('\\')).length
+    return `${count ? 1 : 0},${count}`
+  }
+  return [`--- ${file.baseline === null ? '/dev/null' : 'a/' + file.path}`, `+++ b/${file.path}`,
+    `@@ -${header(oldLines)} +${header(newLines)} @@`, ...oldLines, ...newLines, ''].join('\n')
+}
+
 export class IsolatedWorkspace {
-  private constructor(readonly root: string, readonly head: string, private readonly directory: string,
+  private constructor(readonly root: string, readonly head: string | null, private readonly directory: string,
     private readonly allowed: Map<string, Snapshot>) {}
 
   static async create(cwd: string, selected: string[], include: ReadonlySet<string>, signal: AbortSignal) {
@@ -111,18 +139,20 @@ export class IsolatedWorkspace {
     if (process.platform === 'win32' && new Set(paths.map(path => path.toLowerCase())).size !== paths.length) {
       throw new Error('LMO_PATH_ALIAS')
     }
-    const root = await gitRoot(cwd, signal)
-    const head = (await git(root, ['rev-parse', '--verify', 'HEAD'], signal)).toString().trim()
-    if (!/^[a-f0-9]{40,64}$/.test(head)) throw new Error('LMO_GIT_HEAD')
+    const source = await workspaceRoot(cwd, signal)
+    const root = source.root
+    const head = source.git ? (await git(root, ['rev-parse', '--verify', 'HEAD'], signal)).toString().trim() : null
+    if (head !== null && !/^[a-f0-9]{40,64}$/.test(head)) throw new Error('LMO_GIT_HEAD')
     const directory = await realpath(await mkdtemp(join(tmpdir(), 'dsh-lmo-worker-')))
     const files = new Map<string, Snapshot>()
     try {
       for (const path of paths) {
         signal.throwIfAborted()
-        const [committed, preimage] = await Promise.all([atCommit(root, head, path, signal), snapshot(root, path)])
+        const preimage = await snapshot(root, path)
+        const committed = head ? await atCommit(root, head, path, signal) : preimage
         if (!matchingCheckout(committed, preimage) && !include.has(path)) throw new Error(`LMO_DIRTY_FILE: ${path}`)
         const baseline = include.has(path) ? preimage : committed
-        files.set(path, { path, tracked: committed !== null, baseline, preimage, edit: baseline })
+        files.set(path, { path, baseline, preimage, edit: baseline })
         if (baseline) {
           for (const tree of ['before', 'after']) {
             const target = join(directory, tree, path)
@@ -160,6 +190,7 @@ export class IsolatedWorkspace {
     const files = [...this.allowed.values()].filter(file => !same(file.baseline, file.edit))
     if (!files.length) throw new Error('LMO_EMPTY_PATCH')
     const changes = await Promise.all(files.map(async file => {
+      if (!this.head) return snapshotDiff(file)
       const left = file.baseline === null ? '/dev/null' : 'before/' + file.path
       const right = 'after/' + file.path
       const diff = (await git(this.directory, ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-color',
@@ -216,47 +247,120 @@ export async function codeAgent(workspace: IsolatedWorkspace, paths: string[], a
   throw new Error('LMO_STEP_LIMIT')
 }
 
-export async function applyReviewed(patch: Patch, signal: AbortSignal, authorize: () => void) {
-  const prior = accessLocks.get(patch.root) ?? Promise.resolve()
-  const pending = prior.catch(() => {}).then(async () => {
-    authorize()
-    const head = (await git(patch.root, ['rev-parse', '--verify', 'HEAD'], signal)).toString().trim()
-    if (head !== patch.head) throw new Error('LMO_HEAD_CHANGED')
-    const staged: { file: Snapshot; target: string; temp: string; changed: boolean }[] = []
-    try {
-      for (const file of patch.files) {
-        signal.throwIfAborted()
-        if (!same(await snapshot(patch.root, file.path), file.preimage)) throw new Error(`LMO_CONFLICT: ${file.path}`)
-        const target = await safePath(patch.root, file.path)
-        await mkdir(dirname(target), { recursive: true })
-        const temp = join(dirname(target), '.lmo-' + randomUUID() + '.tmp')
-        staged.push({ file, target, temp, changed: false })
-        await writeFile(temp, file.edit!, { flag: 'wx', mode: (await exists(target))?.mode ?? 0o644 })
-      }
-      for (const operation of staged) {
-        signal.throwIfAborted()
-        authorize()
-        if (!same(await snapshot(patch.root, operation.file.path), operation.file.preimage)) {
-          throw new Error(`LMO_CONFLICT: ${operation.file.path}`)
-        }
-        await rename(operation.temp, operation.target)
-        operation.changed = true
-      }
-    } catch (error) {
-      for (const operation of staged.reverse()) {
-        if (!operation.changed || !same(await snapshot(patch.root, operation.file.path), operation.file.edit)) continue
-        if (operation.file.preimage === null) await rm(operation.target, { force: true })
-        else {
-          await writeFile(operation.temp, operation.file.preimage, { flag: 'wx', mode: (await exists(operation.target))?.mode ?? 0o644 })
-          await rename(operation.temp, operation.target)
-        }
-      }
-      throw error
-    } finally {
-      await Promise.all(staged.map(operation => rm(operation.temp, { force: true })))
+async function locked<T>(root: string, action: () => Promise<T>) {
+  const prior = accessLocks.get(root) ?? Promise.resolve()
+  const pending = prior.catch(() => {}).then(action)
+  accessLocks.set(root, pending)
+  try { return await pending } finally { if (accessLocks.get(root) === pending) accessLocks.delete(root) }
+}
+
+async function checkFiles(root: string, files: Change[], signal: AbortSignal) {
+  for (const file of files) {
+    signal.throwIfAborted()
+    if (!same(await snapshot(root, file.path), file.preimage)) throw new Error(`LMO_CONFLICT: ${file.path}`)
+  }
+}
+
+async function replaceFiles(root: string, files: Change[], signal: AbortSignal, authorize: () => void) {
+  const staged: { file: Change; temp: string; mode: number; changed: boolean }[] = []
+  try {
+    for (const file of files) {
+      signal.throwIfAborted()
+      const target = await safePath(root, file.path)
+      await mkdir(dirname(target), { recursive: true })
+      const temp = join(dirname(target), '.lmo-' + randomUUID() + '.tmp')
+      const mode = (await exists(target))?.mode ?? 0o644
+      staged.push({ file, temp, mode, changed: false })
+      if (file.edit !== null) await writeFile(temp, file.edit, { flag: 'wx', mode, flush: true })
     }
-    return patch.files.map(file => file.path)
+    for (const operation of staged) {
+      signal.throwIfAborted()
+      authorize()
+      const { file, temp } = operation
+      const target = await safePath(root, file.path)
+      if (!same(await snapshot(root, file.path), file.preimage)) throw new Error(`LMO_CONFLICT: ${file.path}`)
+      if (file.edit === null) await rm(target)
+      else await rename(temp, target)
+      operation.changed = true
+    }
+  } catch (error) {
+    for (const { file, temp, changed, mode } of staged.reverse()) {
+      if (!changed || !same(await snapshot(root, file.path), file.edit)) continue
+      const target = await safePath(root, file.path)
+      if (file.preimage === null) await rm(target, { force: true })
+      else {
+        await writeFile(temp, file.preimage, { flag: 'wx', mode, flush: true })
+        await rename(temp, target)
+      }
+    }
+    throw error
+  } finally {
+    await Promise.all(staged.map(operation => rm(operation.temp, { force: true })))
+  }
+  return files.map(file => file.path)
+}
+
+type Receipt = { files: { path: string; before: string | null; after: string }[]; createdDirs?: string[] }
+const recoveryDir = (storage: string, root: string) => join(storage,
+  hash(Buffer.from(process.platform === 'win32' ? root.toLowerCase() : root)))
+
+export async function applyReviewed(patch: Patch, signal: AbortSignal, authorize: () => void, storage: string) {
+  return locked(patch.root, async () => {
+    authorize()
+    if (patch.head !== null) {
+      const head = (await git(patch.root, ['rev-parse', '--verify', 'HEAD'], signal)).toString().trim()
+      if (head !== patch.head) throw new Error('LMO_HEAD_CHANGED')
+    }
+    await checkFiles(patch.root, patch.files, signal)
+    const id = Date.now() + '-' + randomUUID()
+    const dir = recoveryDir(storage, patch.root)
+    const createdDirs = new Set<string>()
+    for (const file of patch.files) {
+      const components = projectPath(file.path).split('/')
+      for (let i = 1; i < components.length; i++) {
+        const path = components.slice(0, i).join('/')
+        if (!await exists(await safePath(patch.root, path))) createdDirs.add(path)
+      }
+    }
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    const receipt: Receipt = { files: patch.files.map(file => ({
+      path: file.path, before: file.preimage?.toString('base64') ?? null, after: hash(file.edit!),
+    })), createdDirs: [...createdDirs].sort((a, b) => b.length - a.length) }
+    const temp = join(dir, id + '.tmp')
+    try {
+      await writeFile(temp, JSON.stringify(receipt), { flag: 'wx', mode: 0o600, flush: true })
+      await rename(temp, join(dir, id + '.json'))
+    } finally { await rm(temp, { force: true }) }
+
+    return { id, paths: await replaceFiles(patch.root, patch.files, signal, authorize) }
   })
-  accessLocks.set(patch.root, pending)
-  try { return await pending } finally { if (accessLocks.get(patch.root) === pending) accessLocks.delete(patch.root) }
+}
+
+export async function rollbackLatest(root: string, storage: string, signal: AbortSignal, authorize: () => void, id?: string) {
+  return locked(root, async () => {
+    authorize()
+    signal.throwIfAborted()
+    const dir = recoveryDir(storage, root)
+    const names = await readdir(dir).catch((error: any) => { if (error.code === 'ENOENT') return []; throw error })
+    const name = names.filter(file => /^\d{13}-[0-9a-f-]{36}\.json$/.test(file) && (id === undefined || file === id + '.json'))
+      .sort().at(-1)
+    if (!name) throw new Error('LMO_ROLLBACK_NOT_FOUND')
+    const receipt = JSON.parse(await readFile(join(dir, name), 'utf8')) as Receipt
+    const files: Change[] = []
+    for (const saved of receipt.files) {
+      signal.throwIfAborted()
+      const before = saved.before === null ? null : Buffer.from(saved.before, 'base64')
+      const current = await snapshot(root, saved.path)
+      if (same(current, before)) continue
+      if (!current || hash(current) !== saved.after) throw new Error(`LMO_ROLLBACK_CONFLICT: ${saved.path}`)
+      files.push({ path: saved.path, preimage: current, edit: before })
+    }
+    const paths = await replaceFiles(root, files, signal, authorize)
+    for (const path of receipt.createdDirs ?? []) {
+      try { await rmdir(await safePath(root, path)) }
+      catch (error: any) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error }
+    }
+    await rename(join(dir, name), join(dir, name.replace(/\.json$/, '.reverted')))
+    return { id: name.slice(0, -5), paths }
+  })
 }

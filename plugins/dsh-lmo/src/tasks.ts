@@ -5,15 +5,15 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Gateway, GatewayError, usageFrom } from './gateway.ts'
 import { IsolatedWorkspace, codeAgent, projectPath, type Patch } from './workspace.ts'
 import { type Endpoint, type Model, type Pool } from './config.ts'
-import type { WriteGrant } from './write-grant.ts'
 
 export type Job = { kind: 'analysis' | 'code'; objective: string; input?: string; paths?: string[] }
-export type Turn = { session: string; turn: number; signal: AbortSignal; cwd?: string; grant?: WriteGrant; include: Set<string> }
+export type Turn = { session: string; turn: number; signal: AbortSignal; cwd?: string; include: Set<string> }
 export type Status = 'queued' | 'running' | 'retrying' | 'succeeded' | 'failed' | 'cancelled' | 'expired' | 'interrupted'
 export type Activity = {
-  id: string; session: string; call: string; turn: number; kind: Job['kind']; status: Status; phase?: 'review' | 'applied' | 'takeover'
+  id: string; session: string; call: string; turn: number; kind: Job['kind']; status: Status; phase?: 'review' | 'applied' | 'takeover' | 'reverted'
   title?: string; model?: string; attempt: number; queuedAt: number; startedAt?: number; elapsedMs?: number; error?: string; files?: string[]
   usage?: { inputTokens: number; outputTokens: number; totalTokens?: number }
+  rollbackId?: string
 }
 type Entry = Activity & { pool: Pool; owner: Turn; job: Job; abort: AbortController; deadline: number; patch?: Patch; output?: string }
 
@@ -113,17 +113,26 @@ export class Tasks {
 
   reviewed(owner: Turn, id: string, revision: string) {
     const [entry] = this.get(owner, [id])
-    if (entry.status !== 'succeeded' || !entry.patch || entry.patch.id !== revision || entry.phase === 'applied') {
+    if (entry.status !== 'succeeded' || !entry.patch || entry.patch.id !== revision || entry.phase !== 'review') {
       throw new Error('LMO_PATCH_NOT_FOUND')
     }
     return entry.patch
   }
 
-  applied(owner: Turn, id: string, files: string[]) {
+  applied(owner: Turn, id: string, files: string[], rollbackId: string) {
     const [entry] = this.get(owner, [id])
     entry.phase = 'applied'
     entry.files = files
+    entry.rollbackId = rollbackId
     this.publish(entry)
+  }
+
+  reverted(id: string) {
+    const row = [...this.history.values()].find(item => item.rollbackId === id)
+    if (!row) return
+    const entry = this.entries.get(row.id)
+    if (entry) { entry.phase = 'reverted'; this.publish(entry) }
+    else { row.phase = 'reverted'; this.persist() }
   }
 
   forCall(call: string) { return [...this.history.values()].filter(row => row.call === call) }
@@ -150,8 +159,8 @@ export class Tasks {
   flush() { return this.pending }
 
   private publish(entry: Entry): Activity {
-    const { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs, error, files, usage } = entry
-    const projection = { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs, error, files, usage }
+    const { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs, error, files, usage, rollbackId } = entry
+    const projection = { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs, error, files, usage, rollbackId }
     const row = Object.fromEntries(Object.entries(projection).filter(([, value]) => value !== undefined)) as Activity
     this.history.set(id, row)
     while (this.history.size > 400) {
@@ -160,6 +169,11 @@ export class Tasks {
       this.history.delete(first.id)
       this.entries.delete(first.id)
     }
+    this.persist()
+    return row
+  }
+
+  private persist() {
     if (this.store) {
       const path = this.store
       const content = JSON.stringify([...this.history.values()])
@@ -171,7 +185,6 @@ export class Tasks {
       })
       void this.pending.catch(() => {})
     }
-    return row
   }
 
   private terminal(entry: Entry, status: Status, error?: string) {
