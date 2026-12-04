@@ -123,11 +123,21 @@ export class LeadRoute extends LlmAdapter {
       if (pool.adaptive && error instanceof GatewayError && error.code === 'RATE_LIMIT') {
         this.onRateLimit(endpoint, error.retryAfter)
       }
-      if (blocks.size) {
-        const cause = budget.timedOut() ? 'TIMEOUT' : error instanceof GatewayError ? error.code : 'TRANSPORT'
+      const cause = budget.timedOut() ? 'TIMEOUT' : error instanceof GatewayError ? error.code : 'TRANSPORT'
+      const reasoningOnly = blocks.size === 1 && blocks.has('reasoning')
+      const retryable = cause === 'TRANSPORT' || cause === 'TIMEOUT' || cause === 'UPSTREAM' || cause === 'RATE_LIMIT'
+      if (blocks.size && (!reasoningOnly || !retryable)) {
         throw new LlmError(`LMO primary stream stopped after output began (${cause})`, 'LMO_STREAM_INTERRUPTED')
       }
-      if (budget.timedOut()) throw new LlmError('LMO primary stream timed out before output began', 'TIMEOUT')
+      if (reasoningOnly) {
+        // This attempt has no answer or actionable tool call. Harness can discard it and retry the step.
+        if (usage) yield { type: 'usage', usage }
+        throw new LlmError(`LMO primary stream stopped during reasoning (${cause})`, cause, {
+          ...(error instanceof GatewayError && error.status ? { status: error.status } : {}),
+          ...(error instanceof GatewayError && error.retryAfter ? { providerRetryAfterMs: error.retryAfter } : {}),
+        })
+      }
+      if (budget.timedOut()) throw new LlmError('LMO primary stream timed out before output began', cause)
       if (error instanceof GatewayError) {
         throw new LlmError('LMO primary model: ' + error.message, error.code, {
           ...(error.status ? { status: error.status } : {}), ...(error.retryAfter ? { providerRetryAfterMs: error.retryAfter } : {}),
