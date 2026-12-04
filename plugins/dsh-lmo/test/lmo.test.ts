@@ -43,7 +43,7 @@ test('reports an actual worker call once under its provider and keeps token buck
   assert.equal(result.message.content, 'ok')
   assert.equal(requests, 1)
   assert.deepEqual(chunks, [{ type: 'usage', usage: { inputTokens: 67, outputTokens: 20, cacheReadTokens: 30,
-    cacheWriteTokens: 3, reasoningTokens: 5, totalTokens: 120 } },
+    cacheWriteTokens: 3, totalTokens: 120 } },
   { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { responseModel: 'worker-revision' } } }])
   assert.equal(usageFrom({ completion_tokens: 5 }), undefined)
 })

@@ -146,13 +146,12 @@ export function usageFrom(body: any) {
   const hit = count(body.prompt_cache_hit_tokens) ?? count(body.prompt_tokens_details?.cached_tokens) ?? 0
   const write = count(body.prompt_tokens_details?.cache_write_tokens) ?? 0
   const input = count(body.prompt_cache_miss_tokens) ?? Math.max(0, prompt - hit - write)
-  const reasoning = count(body.completion_tokens_details?.reasoning_tokens)
   const total = input + hit + write + output
   return {
     inputTokens: input, outputTokens: output,
     ...(hit ? { cacheReadTokens: hit } : {}),
     ...(write ? { cacheWriteTokens: write } : {}),
-    ...(reasoning !== undefined && reasoning <= output ? { reasoningTokens: reasoning } : {}),
+    // Chat Completions includes reasoning in completion_tokens. The meter prices output as a whole.
     ...(Number.isSafeInteger(total) ? { totalTokens: total } : {}),
   }
 }
