@@ -1,5 +1,5 @@
 import { MODEL, ROUTE, type Endpoint, type Pool } from './config.ts'
-import { Gateway, GatewayError, leadStreamBudget, modelIdFrom, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
+import { Gateway, GatewayError, progressBudget, modelIdFrom, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
 import { fromHarness } from './host-sdk.ts'
 
 const { LlmAdapter, LlmError, resolveRetryPolicy } = await fromHarness('@deepseek-ai/dsh-llm')
@@ -67,7 +67,7 @@ export class LeadRoute extends LlmAdapter {
       ...(tools?.length ? { tools } : {}), ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
       ...(options.stop?.length ? { stop: options.stop } : {}),
     }
-    const budget = leadStreamBudget(options.signal)
+    const budget = progressBudget(options.signal)
     let stop = 'stop'
     let usage
     let responseModel = pool.primary.id

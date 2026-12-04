@@ -19,7 +19,7 @@ export class GatewayError extends Error {
 }
 
 // Slow reasoning can still be healthy. Measure inactivity separately from total request time.
-export function leadStreamBudget(parent?: AbortSignal, idleMs = 120_000, totalMs = 900_000) {
+export function progressBudget(parent?: AbortSignal, idleMs = 120_000, totalMs = 900_000) {
   const idle = new AbortController()
   const total = AbortSignal.timeout(totalMs)
   const signal = AbortSignal.any(parent ? [parent, idle.signal, total] : [idle.signal, total])
@@ -33,7 +33,7 @@ export function leadStreamBudget(parent?: AbortSignal, idleMs = 120_000, totalMs
     }
   }
   progress()
-  return { signal, progress, close, timedOut: () => idle.signal.aborted || total.aborted }
+  return { signal, progress, close, expired: () => total.aborted, timedOut: () => idle.signal.aborted || total.aborted }
 }
 
 export class Gateway {
@@ -75,13 +75,50 @@ export class Gateway {
   async complete(endpoint: Endpoint, model: string, messages: WireMessage[], signal: AbortSignal, options: {
     tools?: Tool[]; maxTokens?: number; key?: string; toolChoice?: object; thinking?: boolean
     onUsage?: (usage: unknown, responseModel?: string) => void
+    onProgress?: () => void
   } = {}): Promise<{ message: WireMessage; usage?: any; finishReason?: string; responseModel?: string }> {
     const reply = await this.request(endpoint, '/chat/completions', signal, {
       model, messages, max_tokens: options.maxTokens ?? 1024,
       ...(options.tools?.length ? { tools: options.tools } : {}),
       ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),
       ...(options.thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: options.thinking } }),
+      ...(options.onProgress ? { stream: true, stream_options: { include_usage: true } } : {}),
     }, options.key)
+    if (options.onProgress && reply.headers.get('content-type')?.includes('text/event-stream')) {
+      let content = '', reasoning = '', finishReason: string | undefined, usage: unknown, responseModel: string | undefined
+      const calls = new Map<number, WireCall>()
+      try {
+        for await (const packet of this.packets(reply)) {
+          responseModel = modelIdFrom(packet.model) ?? responseModel
+          usage = packet.usage ?? usage
+          const choice = packet.choices?.[0]
+          const delta = choice?.delta
+          if (choice?.finish_reason) finishReason = choice.finish_reason
+          if (!delta) continue
+          const text = delta.content
+          const thought = delta.reasoning_content ?? delta.reasoning
+          if (typeof text === 'string') content += text
+          if (typeof thought === 'string') reasoning += thought
+          if (text || thought || delta.tool_calls?.length) options.onProgress()
+          for (const part of delta.tool_calls ?? []) {
+            const index = part.index ?? 0
+            let call = calls.get(index)
+            if (!call) {
+              call = { id: '', type: 'function', function: { name: '', arguments: '' } }
+              calls.set(index, call)
+            }
+            if (typeof part.id === 'string' && part.id) call.id = part.id
+            if (typeof part.function?.name === 'string') call.function.name += part.function.name
+            if (typeof part.function?.arguments === 'string') call.function.arguments += part.function.arguments
+          }
+        }
+      } finally { options.onUsage?.(usage, responseModel) }
+      const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call)
+      if (tool_calls.some(call => !call.id || !call.function.name)) throw new GatewayError('BAD_OUTPUT')
+      return { message: { role: 'assistant', content: content || null,
+        ...(reasoning ? { reasoning_content: reasoning } : {}), ...(tool_calls.length ? { tool_calls } : {}) },
+      usage, finishReason, responseModel }
+    }
     const body = await reply.json()
     const responseModel = modelIdFrom(body?.model)
     options.onUsage?.(body?.usage, responseModel)
@@ -96,6 +133,10 @@ export class Gateway {
   async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string) {
     const reply = await this.request(endpoint, '/chat/completions', signal,
       { ...payload, stream: true, stream_options: { include_usage: true } }, key)
+    yield* this.packets(reply)
+  }
+
+  private async *packets(reply: Response) {
     if (!reply.body) throw new GatewayError('BAD_OUTPUT')
     const reader = reply.body.getReader()
     const decoder = new TextDecoder()

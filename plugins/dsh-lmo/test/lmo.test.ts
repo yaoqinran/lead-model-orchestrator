@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { importableProvider, parsePool, PROTOCOL } from '../src/config.ts'
-import { Gateway, leadStreamBudget, usageFrom } from '../src/gateway.ts'
+import { Gateway, progressBudget, usageFrom } from '../src/gateway.ts'
 import { meterWorkerCalls } from '../src/metering.ts'
 import { Tasks } from '../src/tasks.ts'
 import { Scheduling } from '../src/scheduling.ts'
@@ -53,6 +53,9 @@ test('reports an actual worker call once under its provider and keeps token buck
 test('validates a unique lead, endpoint bindings and local credential addresses', () => {
   assert.equal(pool.primary.id, 'test-lead')
   assert.equal(pool.adaptive, true)
+  assert.equal(pool.codeTimeoutMinutes, 15)
+  assert.equal(parsePool({ ...pool, codeTimeoutMinutes: 30 }).codeTimeoutMinutes, 30)
+  assert.throws(() => parsePool({ ...pool, codeTimeoutMinutes: 2 }), /code task timeout/)
   assert.equal(parsePool({ ...pool, adaptive: false }).adaptive, false)
   assert.throws(() => parsePool({ ...pool, workers: [pool.primary] }), /distinct/)
   assert.throws(() => parsePool({ ...pool, endpoints: [{ ...pool.endpoints[0], baseURL: 'http://name:secret@localhost/v1' }] }),
@@ -94,7 +97,7 @@ test('converts fragmented OpenAI SSE while preserving terminal usage packets', a
 })
 
 test('lead stream can exceed its idle window while progressing and stops after a stall', async () => {
-  const budget = leadStreamBudget(undefined, 200, 3000)
+  const budget = progressBudget(undefined, 200, 3000)
   try {
     for (let i = 0; i < 3; i++) {
       await delay(90, undefined, { signal: budget.signal })
@@ -106,10 +109,33 @@ test('lead stream can exceed its idle window while progressing and stops after a
   } finally { budget.close() }
 })
 
+test('reassembles worker tool calls from SSE and counts progress and usage once', async () => {
+  const packets = [
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'write', function: { name: 'write_project_file', arguments: '{"path":' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"example.txt"}' } }] }, finish_reason: 'tool_calls' }] },
+    { choices: [], model: 'actual-worker', usage: { prompt_tokens: 8, completion_tokens: 2 } },
+  ]
+  let progress = 0
+  let metered = 0
+  const gateway = new Gateway(async () => 'synthetic', async (_url, options) => {
+    assert.equal(JSON.parse(String(options?.body)).stream, true)
+    return new Response(packets.map(packet => 'data: ' + JSON.stringify(packet) + '\n\n').join('') + 'data: [DONE]\n\n',
+      { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+  const response = await gateway.complete(pool.endpoints[0], pool.workers[0].id, [], AbortSignal.timeout(1500), {
+    onProgress: () => progress++, onUsage: () => metered++,
+  })
+  assert.equal(response.message.tool_calls?.[0].function.arguments, '{"path":"example.txt"}')
+  assert.equal(response.responseModel, 'actual-worker')
+  assert.equal(response.finishReason, 'tool_calls')
+  assert.equal(progress, 2)
+  assert.equal(metered, 1)
+})
+
 test('lead stream keeps its overall deadline and respects turn cancellation', async () => {
-  const budget = leadStreamBudget(undefined, 500, 140)
+  const budget = progressBudget(undefined, 500, 140)
   const owner = new AbortController()
-  const cancelled = leadStreamBudget(owner.signal)
+  const cancelled = progressBudget(owner.signal)
   try {
     await delay(70)
     budget.progress()
@@ -141,6 +167,9 @@ test('queues real worker attempts, retries bounded transient failures and persis
     assert.equal(result.status, 'succeeded')
     assert.equal(result.model, 'test-worker')
     assert.equal(result.attempt, 2)
+    assert.equal(result.progress, 'model')
+    assert.ok(result.progressAt! >= result.queuedAt)
+    assert.equal(result.deadlineAt! - result.queuedAt, 5 * 60_000)
     assert.equal(result.output, 'Verified.')
     assert.throws(() => service.get({ ...owner, turn: 2 }, [task!.id]), /NOT_FOUND/)
     await service.flush()
@@ -216,6 +245,32 @@ test('dispatches two jobs concurrently with a single worker model and cancels in
     service.cancel(owner.session, owner.turn)
     assert.ok(requests.every(signal => signal.aborted))
     assert.deepEqual(service.forCall('parallel').map(row => row.status), ['cancelled', 'cancelled'])
+  } finally { service.dispose() }
+})
+
+test('retries a stalled worker within the original task deadline', async context => {
+  const setTimer = globalThis.setTimeout
+  context.mock.method(globalThis, 'setTimeout', (callback: (...args: any[]) => void, ms?: number, ...args: any[]) =>
+    setTimer(callback, ms === 120_000 ? 35 : ms, ...args))
+  let calls = 0
+  let firstSignal: AbortSignal | undefined
+  const gateway = new Gateway(async () => 'synthetic', async (_url, options) => {
+    if (++calls === 1) {
+      firstSignal = options?.signal ?? undefined
+      await delay(5_000, undefined, { signal: firstSignal })
+    }
+    return Response.json({ choices: [{ message: { role: 'assistant', content: 'Recovered.' } }] })
+  })
+  const service = new Tasks(gateway)
+  try {
+    const signal = AbortSignal.timeout(5_000)
+    const owner = { session: 'stall', turn: 1, signal, include: new Set<string>() }
+    const [task] = service.dispatch(owner, 'stall', [{ kind: 'analysis', input: 'input', objective: 'check' }], pool)
+    const [result] = await service.collect(owner, [task.id], signal, true, false)
+    assert.equal(firstSignal?.aborted, true)
+    assert.equal(result.status, 'succeeded')
+    assert.equal(result.attempt, 2)
+    assert.equal(result.deadlineAt, task.deadlineAt)
   } finally { service.dispose() }
 })
 

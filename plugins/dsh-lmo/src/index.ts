@@ -30,7 +30,8 @@ const CAPTAIN = 'You are LMO’s only lead model. Answer simple turns directly. 
   + 'Delegate one substantial, verifiable deliverable rather than several small fragments. Pass minimal authorized material and acceptance criteria. '
   + 'Check any example answers or test expectations you are about to include in a delegated task. '
   + 'Prefer one batch with concrete deliverables. If you can work independently, dispatch and later collect all needed IDs in one waiting call. '
-  + 'If your next action depends on the results, use dispatch with wait=true to avoid a separate collection step. Avoid status-only polling. '
+  + 'If your next action depends on the results, use dispatch with wait=true. A pending handle after a wait is still working; '
+  + 'continue independent work or collect with wait=true when needed. Avoid status-only polling or duplicating an active task. '
   + 'A succeeded worker result is a draft. Verify claims against the source and independently check edge cases. '
   + 'If returning code, run appropriate checks using the host tools when available, and report what actually ran. '
   + 'Never report test success from the worker’s text. In PowerShell use a test file, python -m unittest, or a PowerShell here-string. '
@@ -199,8 +200,9 @@ export function apply(ctx: any, config: any) {
   }
   const output = { schema: { type: 'json' }, render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value) }] }
   const resultsForLead = (rows: Awaited<ReturnType<Tasks['collect']>>) => rows.map(
-    ({ id, status, model, error, output, patch, verified }) => ({
+    ({ id, status, model, error, output, patch, verified, progressAt, deadlineAt }) => ({
       id, status, ...(model ? { model } : {}), ...(error ? { error } : {}),
+      ...(['queued', 'running', 'retrying'].includes(status) && deadlineAt ? { deadlineAt, ...(progressAt ? { progressAt } : {}) } : {}),
       ...(output || patch ? { output, patch, verified } : {}),
     }))
   const register = (definition: any) => ctx.effect(() => ctx.tools.register(defineTool(definition), { when: toolScope }))

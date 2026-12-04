@@ -5,7 +5,8 @@ export const PROTOCOL = 'openai-completions'
 
 export type Model = { id: string; endpoint: string; contextWindow: number }
 export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string }
-export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean }
+export const CODE_TIMEOUT_MINUTES = 15
+export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean; codeTimeoutMinutes: number }
 
 export function asObject(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected an object')
@@ -72,7 +73,11 @@ export function parsePool(input: unknown): Pool {
   }
   const adaptive = value.adaptive ?? true
   if (typeof adaptive !== 'boolean') throw new Error('Invalid adaptive scheduling setting')
-  return { endpoints, primary, workers, parallel, adaptive }
+  const codeTimeoutMinutes = value.codeTimeoutMinutes ?? CODE_TIMEOUT_MINUTES
+  if (typeof codeTimeoutMinutes !== 'number' || !Number.isInteger(codeTimeoutMinutes) || codeTimeoutMinutes < 3 || codeTimeoutMinutes > 60) {
+    throw new Error('Invalid code task timeout. Use 3 to 60 minutes.')
+  }
+  return { endpoints, primary, workers, parallel, adaptive, codeTimeoutMinutes }
 }
 
 export function importableProvider(id: string, displayName: string, value: unknown) {

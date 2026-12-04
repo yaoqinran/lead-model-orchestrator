@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { Gateway, GatewayError, usageFrom } from './gateway.ts'
+import { Gateway, GatewayError, progressBudget, usageFrom } from './gateway.ts'
 import { IsolatedWorkspace, codeAgent, projectPath, type Patch } from './workspace.ts'
 import { type Endpoint, type Model, type Pool } from './config.ts'
 import type { WorkerCompletion } from './metering.ts'
@@ -17,6 +17,7 @@ export type Activity = {
   usage?: { inputTokens: number; outputTokens: number; totalTokens?: number }
   rollbackId?: string
   queueMs?: number; parallelLimit?: number
+  progressAt?: number; progress?: 'preparing' | 'model' | 'file'; deadlineAt?: number
 }
 type Entry = Activity & { pool: Pool; owner: Turn; job: Job; abort: AbortController; deadline: number; patch?: Patch; output?: string }
 type StoredActivity = Activity & { samples?: Observation[] }
@@ -94,10 +95,12 @@ export class Tasks {
       }
     }
     const rows = jobs.map(job => {
+      const queuedAt = Date.now()
       const entry: Entry = {
         id: randomUUID(), session: owner.session, turn: owner.turn, call, kind: job.kind, status: 'queued',
         title: job.objective.replace(/\s+/g, ' ').trim().slice(0, 120),
-        attempt: 0, queuedAt: Date.now(), deadline: Date.now() + 180_000, abort: new AbortController(), job, owner, pool,
+        attempt: 0, queuedAt, deadline: queuedAt + (job.kind === 'code' ? pool.codeTimeoutMinutes : 5) * 60_000,
+        abort: new AbortController(), job, owner, pool,
       }
       this.entries.set(entry.id, entry)
       return this.publish(entry)
@@ -209,9 +212,9 @@ export class Tasks {
 
   private publish(entry: Entry): Activity {
     const { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs, error,
-      files, usage, rollbackId, queueMs, parallelLimit } = entry
+      files, usage, rollbackId, queueMs, parallelLimit, progressAt, progress } = entry
     const projection = { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs,
-      error, files, usage, rollbackId, queueMs, parallelLimit }
+      error, files, usage, rollbackId, queueMs, parallelLimit, progressAt, progress, deadlineAt: entry.deadline }
     const row = Object.fromEntries(Object.entries(projection).filter(([, value]) => value !== undefined)) as Activity
     this.history.set(id, row)
     while (this.history.size > 400) {
@@ -282,9 +285,19 @@ export class Tasks {
   }
 
   private async run(entry: Entry, worker: Model, gateway: string, route: string, cap: number) {
-    const signal = AbortSignal.any([entry.abort.signal, entry.owner.signal, AbortSignal.timeout(
-      Math.max(1, Math.min(75_000, entry.deadline - Date.now()))
-    )])
+    const budget = progressBudget(AbortSignal.any([entry.abort.signal, entry.owner.signal]),
+      120_000, Math.max(1, entry.deadline - Date.now()))
+    const { signal } = budget
+    const progress = (stage: NonNullable<Activity['progress']>, force = false) => {
+      signal.throwIfAborted()
+      budget.progress()
+      const now = Date.now()
+      if (force || stage !== entry.progress || now - (entry.progressAt ?? 0) >= 2_000) {
+        entry.progress = stage
+        entry.progressAt = now
+        this.publish(entry)
+      }
+    }
     const endpoint = endpointOf(worker, entry.pool)
     this.inFlight.set(entry.id, gateway + ':' + route)
     entry.model = worker.id
@@ -293,19 +306,21 @@ export class Tasks {
     if (entry.attempt === 1) entry.queueMs = entry.startedAt - entry.queuedAt
     entry.parallelLimit = cap
     entry.status = 'running'
-    this.publish(entry)
     try {
+      progress('preparing', true)
       if (entry.job.kind === 'code') {
         const workspace = await IsolatedWorkspace.create(entry.owner.cwd!, entry.job.paths!, entry.owner.include, signal)
         try {
+          progress('preparing', true)
           const result = await codeAgent(workspace, entry.job.paths!, entry.job.objective, signal,
             async (messages, tools, innerSignal) => {
               const response = await this.complete(entry.session, endpoint, worker, messages, innerSignal,
-                { tools, maxTokens: entry.error === 'OUTPUT_TRUNCATED' ? 6144 : 4096 })
+                { tools, maxTokens: entry.error === 'OUTPUT_TRUNCATED' ? 6144 : 4096, onProgress: () => progress('model') })
               this.addUsage(entry, response.usage)
+              progress('model', true)
               if (response.finishReason === 'length') throw new GatewayError('OUTPUT_TRUNCATED')
               return response
-            })
+            }, () => progress('file', true))
           entry.output = result.summary
           entry.patch = result.patch
           entry.phase = 'review'
@@ -326,8 +341,9 @@ export class Tasks {
             + 'When corrected code is requested, honor the requested format and write actual line breaks in multiline source. '
             + 'Do not claim you executed or verified any code. ' + recovery },
           { role: 'user', content: JSON.stringify({ objective: entry.job.objective, material: entry.job.input }) },
-        ], signal, { maxTokens: entry.error === 'OUTPUT_TRUNCATED' ? 4096 : 1536 })
+        ], signal, { maxTokens: entry.error === 'OUTPUT_TRUNCATED' ? 4096 : 1536, onProgress: () => progress('model') })
         this.addUsage(entry, response.usage)
+        progress('model', true)
         if (response.finishReason === 'length' || (response.message.content?.length ?? 0) > 12_000) {
           throw new GatewayError('OUTPUT_TRUNCATED')
         }
@@ -344,10 +360,13 @@ export class Tasks {
       if (!active.has(entry.status)) return
       const cancelled = entry.abort.signal.aborted || entry.owner.signal.aborted
       const temporary = error instanceof GatewayError && error.retryable || signal.aborted
-      const code = error instanceof GatewayError ? error.code : signal.aborted ? 'TIMEOUT'
+      const deadlineReached = budget.expired() || Date.now() >= entry.deadline
+      const code = deadlineReached ? 'DEADLINE' : budget.timedOut() ? 'WORKER_STALLED'
+        : error instanceof GatewayError ? error.code
         : typeof error?.message === 'string' && /^LMO_[A-Z_]+(?:: .+)?$/.test(error.message) ? error.message : 'WORKER_FAILED'
-      if (!cancelled && (code === 'RATE_LIMIT' || code === 'TIMEOUT')) {
-        this.observeAttempt(entry, gateway, route, code, error instanceof GatewayError ? error.retryAfter : undefined)
+      if (!cancelled && (code === 'RATE_LIMIT' || code === 'TIMEOUT' || code === 'WORKER_STALLED')) {
+        this.observeAttempt(entry, gateway, route, code === 'RATE_LIMIT' ? code : 'TIMEOUT',
+          error instanceof GatewayError ? error.retryAfter : undefined)
       }
       if (!cancelled && temporary && entry.attempt < 3 && Date.now() < entry.deadline) {
         const jitter = Math.round(Math.random() * 250)
@@ -362,9 +381,11 @@ export class Tasks {
           this.cooldown.set(endpoint.baseURL, Math.max(this.cooldown.get(endpoint.baseURL) ?? 0,
             Date.now() + (error instanceof GatewayError ? error.retryAfter ?? 2500 : 2500)))
         }
-        this.terminal(entry, cancelled ? 'cancelled' : signal.aborted ? 'expired' : 'failed', cancelled ? 'CANCELLED' : code)
+        this.terminal(entry, cancelled ? 'cancelled' : deadlineReached || budget.timedOut() ? 'expired' : 'failed',
+          cancelled ? 'CANCELLED' : code)
       }
     } finally {
+      budget.close()
       this.inFlight.delete(entry.id)
       this.pump()
     }

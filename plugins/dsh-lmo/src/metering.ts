@@ -3,7 +3,7 @@ import type { Endpoint, Model } from './config.ts'
 
 type Complete = Gateway['complete']
 type Response = Awaited<ReturnType<Complete>>
-type MeteredOptions = Pick<NonNullable<Parameters<Complete>[4]>, 'tools' | 'maxTokens'>
+type MeteredOptions = Pick<NonNullable<Parameters<Complete>[4]>, 'tools' | 'maxTokens' | 'onProgress'>
 export type WorkerCompletion = (sessionId: string, endpoint: Endpoint, model: Model,
   messages: Parameters<Complete>[2], signal: AbortSignal, options: MeteredOptions) => Promise<Response>
 

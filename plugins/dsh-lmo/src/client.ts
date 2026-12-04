@@ -1,4 +1,4 @@
-import { PROTOCOL } from './config.ts'
+import { CODE_TIMEOUT_MINUTES, PROTOCOL } from './config.ts'
 
 const API = '/plugins/lmo/api'
 const box = { border: '1px solid var(--dsw-alias-border, #64748b66)', borderRadius: 10, padding: 12, margin: '8px 0' }
@@ -49,6 +49,7 @@ window.__ModuleLoader__.load({
       const [models, setModels] = useState([modelRow('internal', true), modelRow('internal')])
       const [parallel, setParallel] = useState(2)
       const [adaptive, setAdaptive] = useState(true)
+      const [codeTimeoutMinutes, setCodeTimeoutMinutes] = useState(CODE_TIMEOUT_MINUTES)
       const [knownKeys, setKnownKeys] = useState({})
       const [imports, setImports] = useState([])
       const [selectedImport, selectImport] = useState('')
@@ -67,6 +68,7 @@ window.__ModuleLoader__.load({
             setModels([{ ...view.pool.primary, master: true }, ...view.pool.workers.map((row: any) => ({ ...row, master: false }))])
             setParallel(view.pool.parallel)
             setAdaptive(view.pool.adaptive !== false)
+            setCodeTimeoutMinutes(view.pool.codeTimeoutMinutes ?? CODE_TIMEOUT_MINUTES)
             setKnownKeys(Object.fromEntries(view.pool.endpoints.map((row: any) => [
               row.id, view.credentials[row.id] ? row.baseURL : null,
             ])))
@@ -125,7 +127,7 @@ window.__ModuleLoader__.load({
           const { master, ...primary } = models.find((row: any) => row.master) ?? {}
           const workers = models.filter((row: any) => !row.master).map(({ master, ...row }: any) => row)
           const keys = Object.fromEntries(endpoints.filter((row: any) => row.key).map((row: any) => [row.id, row.key]))
-          const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel, adaptive }
+          const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel, adaptive, codeTimeoutMinutes }
           const result = await api('save', { data: { pool, keys } })
           setKnownKeys(Object.fromEntries(result.pool.endpoints.map((row: any) => [row.id, row.baseURL])))
           setEndpoints((rows: any[]) => rows.map(row => ({ ...row, key: '' })))
@@ -213,10 +215,14 @@ window.__ModuleLoader__.load({
           h('div', { style: header },
             input(t('次模型并发上限', 'Worker concurrency limit'), { type: 'number', min: 1, max: 4, value: parallel,
               onChange: (e: any) => setParallel(Number(e.target.value)) }),
+            input(t('次模型代码任务最长时间（分钟）', 'Worker code task time limit (minutes)'),
+              { type: 'number', min: 3, max: 60, step: 1, value: codeTimeoutMinutes,
+                onChange: (e: any) => setCodeTimeoutMinutes(Number(e.target.value)) }),
             h('label', null, h('input', { type: 'checkbox', checked: adaptive,
               onChange: (e: any) => setAdaptive(e.target.checked) }), ' ', t('自适应调度', 'Adaptive scheduling')),
             h('button', { type: 'button', style: accent, onClick: () => void save(),
-              disabled: !!busy || loading || models.length < 2 || models.some((row: any) => !row.id) },
+              disabled: !!busy || loading || models.length < 2 || models.some((row: any) => !row.id)
+                || !Number.isInteger(codeTimeoutMinutes) || codeTimeoutMinutes < 3 || codeTimeoutMinutes > 60 },
               busy === 'save' ? t('检查连接中…', 'Checking connection…') : t('测试并保存', 'Test and save'))),
           message && h('p', { role: 'status' }, message),
           error && h('p', { role: 'alert' }, ({
@@ -260,6 +266,10 @@ window.__ModuleLoader__.load({
             row.attempt ? ` · ${t('尝试', 'Attempt')} ${row.attempt}` : '',
             row.queueMs === undefined ? '' : ` · ${t('首次排队', 'Initial queue')} ${(row.queueMs / 1000).toFixed(1)} s`,
             row.parallelLimit === undefined ? '' : ` · ${t('并发上限', 'Concurrency limit')} ${row.parallelLimit}`,
+            row.progressAt === undefined ? '' : ` · ${t('最近进展', 'Last progress')} ${new Date(row.progressAt).toLocaleTimeString()} `,
+            row.progress === 'preparing' ? t('准备执行', 'Preparing')
+              : row.progress === 'model' ? t('模型响应', 'Model response')
+              : row.progress === 'file' ? t('完成文件操作', 'File operation finished') : '',
             row.elapsedMs === undefined ? '' : ` · ${(row.elapsedMs / 1000).toFixed(1)} s`,
             row.usage?.totalTokens === undefined ? '' : ` · ${row.usage.totalTokens.toLocaleString()} tok`,
             row.phase ? ' · ' + phase[row.phase] : '', row.error ? ' · ' + row.error : '',
