@@ -7,7 +7,8 @@ import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { importableProvider, parsePool, PROTOCOL } from '../src/config.ts'
-import { Gateway } from '../src/gateway.ts'
+import { Gateway, usageFrom } from '../src/gateway.ts'
+import { meterWorkerCalls } from '../src/metering.ts'
 import { Tasks } from '../src/tasks.ts'
 import { applyReviewed, IsolatedWorkspace, projectPath, rollbackLatest } from '../src/workspace.ts'
 
@@ -16,6 +17,35 @@ const pool = parsePool({
   endpoints: [{ id: 'internal', name: 'Test', baseURL: 'http://127.0.0.1/v1', protocol: PROTOCOL }],
   primary: { endpoint: 'internal', id: 'test-lead' },
   workers: [{ endpoint: 'internal', id: 'test-worker' }], parallel: 2,
+})
+
+test('reports an actual worker call once under its provider and keeps token buckets disjoint', async () => {
+  let requests = 0
+  const gateway = new Gateway(async () => 'synthetic', async () => {
+    requests++
+    return Response.json({ model: 'worker-revision', usage: { prompt_tokens: 100, completion_tokens: 20,
+      prompt_cache_hit_tokens: 30, prompt_cache_miss_tokens: 67, prompt_tokens_details: { cache_write_tokens: 3 },
+      completion_tokens_details: { reasoning_tokens: 5 } }, choices: [{ message: { role: 'assistant', content: 'ok' } }] })
+  })
+  const llm = {}
+  const chunks: any[] = []
+  const ctx = { llm, async *waterfall(service: object, event: string, options: any, next: () => AsyncIterable<unknown>) {
+    assert.equal(service, llm)
+    assert.equal(event, 'llm/stream')
+    assert.equal(options.provider, 'test-provider')
+    assert.equal(options.model, 'test-worker')
+    assert.equal(options.sessionId, 'parent')
+    for await (const chunk of next()) { chunks.push(chunk); yield chunk }
+  } }
+  const completion = meterWorkerCalls(ctx, gateway)
+  const result = await completion('parent', { ...pool.endpoints[0], provider: 'test-provider' }, pool.workers[0],
+    [{ role: 'user', content: 'probe' }], AbortSignal.timeout(2000), {})
+  assert.equal(result.message.content, 'ok')
+  assert.equal(requests, 1)
+  assert.deepEqual(chunks, [{ type: 'usage', usage: { inputTokens: 67, outputTokens: 20, cacheReadTokens: 30,
+    cacheWriteTokens: 3, reasoningTokens: 5, totalTokens: 120 } },
+  { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { responseModel: 'worker-revision' } } }])
+  assert.equal(usageFrom({ completion_tokens: 5 }), undefined)
 })
 
 test('validates a unique lead, endpoint bindings and local credential addresses', () => {

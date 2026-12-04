@@ -255,6 +255,7 @@ window.__ModuleLoader__.load({
             ` · ${label[row.status] ?? row.status}`,
             row.attempt ? ` · ${t('尝试', 'Attempt')} ${row.attempt}` : '',
             row.elapsedMs === undefined ? '' : ` · ${(row.elapsedMs / 1000).toFixed(1)} s`,
+            row.usage?.totalTokens === undefined ? '' : ` · ${row.usage.totalTokens.toLocaleString()} tok`,
             row.phase ? ' · ' + phase[row.phase] : '', row.error ? ' · ' + row.error : '',
             row.files?.length ? h('div', null, row.files.join(', ')) : null,
             row.rollbackId && row.phase === 'applied' ? h('div', { style: subtle },

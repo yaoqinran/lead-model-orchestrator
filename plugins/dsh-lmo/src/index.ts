@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { MODEL, ROUTE, PROTOCOL, apiBase, asObject, bounded, endpointId, importableProvider, parsePool, type Endpoint, type Pool } from './config.ts'
 import { Gateway, GatewayError, probePrimary } from './gateway.ts'
 import { LeadRoute } from './model-route.ts'
+import { meterWorkerCalls } from './metering.ts'
 import { Tasks, type Job, type Turn } from './tasks.ts'
 import { applyReviewed, projectPath, rollbackLatest, workspaceRoot } from './workspace.ts'
 import { fromHarness } from './host-sdk.ts'
@@ -138,7 +139,7 @@ export function apply(ctx: any, config: any) {
   })
   const activeTurns = new Map<string, Turn & { force: boolean; off: boolean; preview: boolean }>()
   const directory = config.stateDirectory || join(process.env.DSH_PROFILE_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles', 'desktop'), 'lmo')
-  const tasks = new Tasks(gateway, join(directory, 'activity.json'))
+  const tasks = new Tasks(gateway, join(directory, 'activity.json'), meterWorkerCalls(ctx, gateway))
   const recovery = join(directory, 'recovery')
   const ready = tasks.restore().catch(() => ctx.logger.warn('LMO activity history could not be restored'))
   ctx.effect(() => () => tasks.dispose())

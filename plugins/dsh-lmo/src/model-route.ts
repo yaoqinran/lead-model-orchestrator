@@ -1,5 +1,5 @@
 import { MODEL, ROUTE, type Pool } from './config.ts'
-import { Gateway, GatewayError, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
+import { Gateway, GatewayError, modelIdFrom, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
 import { fromHarness } from './host-sdk.ts'
 
 const { LlmAdapter, LlmError, resolveRetryPolicy } = await fromHarness('@deepseek-ai/dsh-llm')
@@ -29,8 +29,7 @@ export function harnessMessages(messages: readonly any[], system?: string): Wire
 }
 
 export class LeadRoute extends LlmAdapter {
-  constructor(private readonly pool: () => Pool | undefined, private readonly gateway: Gateway,
-    private readonly measured: (usage: unknown) => void = () => {}) { super() }
+  constructor(private readonly pool: () => Pool | undefined, private readonly gateway: Gateway) { super() }
 
   providerInfo() { return { id: ROUTE, name: 'LMO' } }
   providerRetryPolicy() {
@@ -70,10 +69,12 @@ export class LeadRoute extends LlmAdapter {
     const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000)
     let stop = 'stop'
     let usage
+    let responseModel = pool.primary.id
     let nextIndex = 0
     const blocks = new Map<string, { index: number; type: string; text: string; id?: string; name?: string }>()
     try {
       for await (const packet of this.gateway.stream(endpoint, payload, signal)) {
+        responseModel = modelIdFrom(packet.model) ?? responseModel
         usage = usageFrom(packet.usage) ?? usage
         const choice = packet.choices?.[0]
         if (!choice) continue
@@ -112,8 +113,9 @@ export class LeadRoute extends LlmAdapter {
           ? { type: block.type, id: block.id, name: block.name, arguments: block.text || '{}' }
           : { type: block.type, text: block.text } }
       }
-      if (usage) { this.measured(usage); yield { type: 'usage', usage } }
-      yield { type: 'finish', reason: { kind: stop === 'tool_calls' ? 'tool-calls' : stop === 'length' ? 'max-tokens' : 'stop' } }
+      if (usage) yield { type: 'usage', usage }
+      yield { type: 'finish', reason: { kind: stop === 'tool_calls' ? 'tool-calls' : stop === 'length' ? 'max-tokens' : 'stop' },
+        replayState: { response: { responseModel } } }
     } catch (error) {
       if (options.signal?.aborted) throw options.signal.reason
       if (blocks.size) {

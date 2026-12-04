@@ -56,7 +56,8 @@ export class Gateway {
 
   async complete(endpoint: Endpoint, model: string, messages: WireMessage[], signal: AbortSignal, options: {
     tools?: Tool[]; maxTokens?: number; key?: string; toolChoice?: object; thinking?: boolean
-  } = {}): Promise<{ message: WireMessage; usage?: any; finishReason?: string }> {
+    onUsage?: (usage: unknown, responseModel?: string) => void
+  } = {}): Promise<{ message: WireMessage; usage?: any; finishReason?: string; responseModel?: string }> {
     const reply = await this.request(endpoint, '/chat/completions', signal, {
       model, messages, max_tokens: options.maxTokens ?? 1024,
       ...(options.tools?.length ? { tools: options.tools } : {}),
@@ -64,12 +65,14 @@ export class Gateway {
       ...(options.thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: options.thinking } }),
     }, options.key)
     const body = await reply.json()
+    const responseModel = modelIdFrom(body?.model)
+    options.onUsage?.(body?.usage, responseModel)
     const choice = body?.choices?.[0]
     const message = choice?.message
     if (!message || (typeof message.content !== 'string' && !Array.isArray(message.tool_calls))) {
       throw new GatewayError('BAD_OUTPUT')
     }
-    return { message, usage: body.usage, finishReason: choice.finish_reason }
+    return { message, usage: body.usage, finishReason: choice.finish_reason, responseModel }
   }
 
   async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string) {
@@ -128,12 +131,28 @@ export async function probePrimary(gateway: Gateway, endpoint: Endpoint, model: 
   if (!text.trim()) throw new GatewayError('STREAM_UNSUPPORTED')
 }
 
+const count = (value: unknown): number | undefined => typeof value === 'number'
+  && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+
+export function modelIdFrom(value: unknown) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 200 || /[\x00-\x1f]/.test(value)) return undefined
+  return value.trim()
+}
+
 export function usageFrom(body: any) {
-  if (!Number.isFinite(body?.prompt_tokens) || !Number.isFinite(body?.completion_tokens)) return undefined
-  const cache = body.prompt_tokens_details?.cached_tokens ?? 0
+  const prompt = count(body?.prompt_tokens)
+  const output = count(body?.completion_tokens)
+  if (prompt === undefined || output === undefined) return undefined
+  const hit = count(body.prompt_cache_hit_tokens) ?? count(body.prompt_tokens_details?.cached_tokens) ?? 0
+  const write = count(body.prompt_tokens_details?.cache_write_tokens) ?? 0
+  const input = count(body.prompt_cache_miss_tokens) ?? Math.max(0, prompt - hit - write)
+  const reasoning = count(body.completion_tokens_details?.reasoning_tokens)
+  const total = input + hit + write + output
   return {
-    inputTokens: Math.max(0, body.prompt_tokens - cache), outputTokens: body.completion_tokens,
-    ...(cache ? { cacheReadTokens: cache } : {}),
-    ...(Number.isFinite(body.total_tokens) ? { totalTokens: body.total_tokens } : {}),
+    inputTokens: input, outputTokens: output,
+    ...(hit ? { cacheReadTokens: hit } : {}),
+    ...(write ? { cacheWriteTokens: write } : {}),
+    ...(reasoning !== undefined && reasoning <= output ? { reasoningTokens: reasoning } : {}),
+    ...(Number.isSafeInteger(total) ? { totalTokens: total } : {}),
   }
 }
