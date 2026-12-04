@@ -26,15 +26,16 @@ const NON_MUTATION = /(?:只用主模型|仅用主模型|不要委派|do not del
 const FORCE_DELEGATION = /(?:这轮用次模型|使用次模型|use (?:the )?secondary model)/i
 const PREVIEW_ONLY = /(?:只|仅)(?:做|需)?(?:预览|审查)|请勿(?:应用|写回)|不要(?:应用|写回)|preview only|do not apply/i
 const CAPTAIN = 'You are LMO’s only lead model. Answer simple turns directly. Use lmo_dispatch only for independent '
-  + 'facts, analysis, review, or tasks you can validate. Pass the smallest authorized materials and acceptance criteria. '
+  + 'facts, analysis, review, or tasks you can validate. Keep straightforward tasks direct if dispatch and review would take as much work. '
+  + 'Delegate one substantial, verifiable deliverable rather than several small fragments. Pass minimal authorized material and acceptance criteria. '
   + 'Check any example answers or test expectations you are about to include in a delegated task. '
-  + 'Dispatch returns handles immediately; continue independent work while workers run, then collect and review all needed results. '
+  + 'Prefer one batch with concrete deliverables. If you can work independently, dispatch and later collect all needed IDs in one waiting call. '
+  + 'If your next action depends on the results, use dispatch with wait=true to avoid a separate collection step. Avoid status-only polling. '
   + 'A succeeded worker result is a draft. Verify claims against the source and independently check edge cases. '
   + 'If returning code, run appropriate checks using the host tools when available, and report what actually ran. '
   + 'Never report test success from the worker’s text. In PowerShell use a test file, python -m unittest, or a PowerShell here-string. '
-  + 'Code workers edit isolated copies. When the user asks for a change, inspect the patch and apply the exact revision '
-  + 'using individual relative file paths in dispatch, including each test file. Directory paths and globs are unsupported. '
-  + 'within the requested scope without asking for a second confirmation. Honor requests for preview only. '
+  + 'Code workers edit isolated copies. In dispatch list individual relative file paths, including each test file. '
+  + 'When the user asks for changes, inspect and apply the exact revision within scope without asking again. Honor preview-only requests. '
   + 'Use lmo_apply_patch for these patches so the workspace has a recovery snapshot. Report its rollback ID. '
   + 'Run ordinary checks yourself. Use lmo_rollback_patch if the user asks to undo an LMO patch. '
   + '“这轮用次模型” asks you to dispatch a meaningful independent task. “这轮只用主模型” disables dispatch. '
@@ -137,13 +138,13 @@ export function apply(ctx: any, config: any) {
     if (!value) throw new GatewayError('MISSING_CREDENTIAL')
     return value
   })
-  const activeTurns = new Map<string, Turn & { force: boolean; off: boolean; preview: boolean }>()
+  const activeTurns = new Map<string, Turn & { force: boolean; off: boolean; preview: boolean; pressure: boolean }>()
   const directory = config.stateDirectory || join(process.env.DSH_PROFILE_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles', 'desktop'), 'lmo')
   const tasks = new Tasks(gateway, join(directory, 'activity.json'), meterWorkerCalls(ctx, gateway))
   const recovery = join(directory, 'recovery')
   const ready = tasks.restore().catch(() => ctx.logger.warn('LMO activity history could not be restored'))
   ctx.effect(() => () => tasks.dispose())
-  const lead = new LeadRoute(activePool, gateway)
+  const lead = new LeadRoute(activePool, gateway, (endpoint, retryAfter) => tasks.primaryRateLimit(endpoint, retryAfter))
   const registration = ctx.llm.registerAdapter([ROUTE], lead)
   ctx.effect(() => registration)
   ctx.inject(['settings'], (settingsCtx: any) => {
@@ -159,11 +160,14 @@ export function apply(ctx: any, config: any) {
     const previous = activeTurns.get(session)
     if (previous?.turn === step.turn) return decision
     const text = textOf(step.messages ?? [])
+    await ready
+    const pool = activePool()
     let include: Set<string>
     try { include = fileGrants(text) } catch { include = new Set() }
     activeTurns.set(session, { session, turn: step.turn, signal: step.signal,
       cwd: step.agent.session.header.cwd, include,
-      off: NON_MUTATION.test(text), force: FORCE_DELEGATION.test(text), preview: PREVIEW_ONLY.test(text) })
+      off: NON_MUTATION.test(text), force: FORCE_DELEGATION.test(text), preview: PREVIEW_ONLY.test(text),
+      pressure: pool ? tasks.workerPoolUnderPressure(pool) : false })
     return decision
   })
   ctx.on('session/event', (session: any, event: any) => {
@@ -184,7 +188,8 @@ export function apply(ctx: any, config: any) {
       if (assembly.modelSelection?.provider !== ROUTE || assembly.modelSelection?.model !== MODEL) return ''
       const turn = activeTurns.get(String(assembly.agent?.session?.id))
       return CAPTAIN + (turn?.off ? ' The user has disabled delegation for this turn.'
-        : turn?.force ? ' The user has requested secondary assistance; dispatch a useful independent task.' : '')
+        : turn?.force ? ' The user has requested secondary assistance; dispatch a useful independent task.'
+        : turn?.pressure ? ' All worker routes currently face queue pressure. Keep small tasks direct; delegate only a substantial independent deliverable.' : '')
     } })
   const toolScope = ({ modelSelection }: any) => modelSelection?.provider === ROUTE && modelSelection?.model === MODEL
   const ownerOf = (exec: any) => {
@@ -193,16 +198,22 @@ export function apply(ctx: any, config: any) {
     return owner
   }
   const output = { schema: { type: 'json' }, render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value) }] }
+  const resultsForLead = (rows: Awaited<ReturnType<Tasks['collect']>>) => rows.map(
+    ({ id, status, model, error, output, patch, verified }) => ({
+      id, status, ...(model ? { model } : {}), ...(error ? { error } : {}),
+      ...(output || patch ? { output, patch, verified } : {}),
+    }))
   const register = (definition: any) => ctx.effect(() => ctx.tools.register(defineTool(definition), { when: toolScope }))
   register({
-    name: 'lmo_dispatch', description: 'Queue up to four independent LMO tasks and return handles immediately.',
-    parameters: { tasks: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
+    name: 'lmo_dispatch', description: 'Queue up to four independent jobs. Wait for results in the same call when dependent.',
+    parameters: { wait: { type: 'boolean', description: 'Wait up to 60 seconds and return drafts or pending handles.' },
+      tasks: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
       kind: { type: 'string', required: true, enum: ['analysis', 'code'] },
       objective: { type: 'string', required: true, description: 'Goal and testable acceptance criteria.' },
       input: { type: 'string', description: 'Authorized text for an analysis task.' },
       paths: { type: 'array', items: { type: 'string' }, description: 'List specific project-relative files, including new source and test files. No directory, wildcard or trailing slash.' },
     } } } }, output,
-    async execute(args: { tasks: Job[] }, exec: any) {
+    async execute(args: { tasks: Job[]; wait?: boolean }, exec: any) {
       await ready
       const turn = ownerOf(exec)
       if (turn.off) throw new Error('LMO_DELEGATION_DISABLED')
@@ -212,7 +223,9 @@ export function apply(ctx: any, config: any) {
         if (!turn.cwd) throw new Error('LMO_WORKSPACE_REQUIRED')
         scope(exec.agent, ctx, (await workspaceRoot(turn.cwd, exec.signal)).root, false)
       }
-      return { tasks: tasks.dispatch(turn, String(exec.callId), args.tasks, current) }
+      const queued = tasks.dispatch(turn, String(exec.callId), args.tasks, current)
+      if (args.wait) return { tasks: resultsForLead(await tasks.collect(turn, queued.map(row => row.id), exec.signal, true, false)) }
+      return { tasks: queued.map(({ id, status }) => ({ id, status })) }
     },
   })
   register({
@@ -221,7 +234,7 @@ export function apply(ctx: any, config: any) {
       wait: { type: 'boolean' }, takeover: { type: 'boolean', description: 'Mark failed tasks that the lead will handle itself.' } },
     output,
     async execute(args: { ids: string[]; wait?: boolean; takeover?: boolean }, exec: any) {
-      return { tasks: await tasks.collect(ownerOf(exec), args.ids, exec.signal, args.wait ?? false, args.takeover ?? false) }
+      return { tasks: resultsForLead(await tasks.collect(ownerOf(exec), args.ids, exec.signal, args.wait ?? true, args.takeover ?? false)) }
     },
   })
   register({

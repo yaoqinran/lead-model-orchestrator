@@ -5,7 +5,7 @@ export const PROTOCOL = 'openai-completions'
 
 export type Model = { id: string; endpoint: string; contextWindow: number }
 export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string }
-export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number }
+export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean }
 
 export function asObject(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected an object')
@@ -70,7 +70,9 @@ export function parsePool(input: unknown): Pool {
   if (typeof parallel !== 'number' || !Number.isInteger(parallel) || parallel < 1 || parallel > 4) {
     throw new Error('Concurrency must be between 1 and 4')
   }
-  return { endpoints, primary, workers, parallel }
+  const adaptive = value.adaptive ?? true
+  if (typeof adaptive !== 'boolean') throw new Error('Invalid adaptive scheduling setting')
+  return { endpoints, primary, workers, parallel, adaptive }
 }
 
 export function importableProvider(id: string, displayName: string, value: unknown) {

@@ -10,6 +10,8 @@ import { importableProvider, parsePool, PROTOCOL } from '../src/config.ts'
 import { Gateway, usageFrom } from '../src/gateway.ts'
 import { meterWorkerCalls } from '../src/metering.ts'
 import { Tasks } from '../src/tasks.ts'
+import { Scheduling } from '../src/scheduling.ts'
+import { compareReports } from '../bench/recommend.mjs'
 import { applyReviewed, IsolatedWorkspace, projectPath, rollbackLatest } from '../src/workspace.ts'
 
 const git = (cwd: string, ...args: string[]) => promisify(execFile)('git', args, { cwd, windowsHide: true })
@@ -50,6 +52,8 @@ test('reports an actual worker call once under its provider and keeps token buck
 
 test('validates a unique lead, endpoint bindings and local credential addresses', () => {
   assert.equal(pool.primary.id, 'test-lead')
+  assert.equal(pool.adaptive, true)
+  assert.equal(parsePool({ ...pool, adaptive: false }).adaptive, false)
   assert.throws(() => parsePool({ ...pool, workers: [pool.primary] }), /distinct/)
   assert.throws(() => parsePool({ ...pool, endpoints: [{ ...pool.endpoints[0], baseURL: 'http://name:secret@localhost/v1' }] }),
     /embedded credentials/)
@@ -115,6 +119,14 @@ test('queues real worker attempts, retries bounded transient failures and persis
     const reopened = new Tasks(gateway, file)
     await reopened.restore()
     assert.equal(reopened.forCall('call')[0].status, 'succeeded')
+    const queued = reopened.dispatch(owner, 'after-restart', [
+      { kind: 'analysis', input: 'text', objective: 'review again' },
+      { kind: 'analysis', input: 'text', objective: 'review separately' },
+    ], pool)
+    const restored = await reopened.collect(owner, queued.map(row => row.id), AbortSignal.timeout(5000), true, false)
+    assert.deepEqual(restored.map(row => row.parallelLimit), [1, 1])
+    reopened.dispose()
+    await reopened.flush()
     const [cancelled] = service.dispatch(owner, 'cancel', [{ kind: 'analysis', input: 'text', objective: 'review' }], pool)
     service.cancel(owner.session, owner.turn)
     assert.equal(service.forCall('cancel')[0].id, cancelled?.id)
@@ -124,6 +136,38 @@ test('queues real worker attempts, retries bounded transient failures and persis
     await service.flush()
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('reduces shared-gateway concurrency on 429 and restores one slot per four healthy completions', () => {
+  const scheduling = new Scheduling()
+  const now = Date.now()
+  const sample = { gateway: 'shared', route: 'model', kind: 'analysis' as const, elapsedMs: 1_000 }
+  scheduling.observe({ ...sample, at: now, outcome: 'RATE_LIMIT', retryAfter: 1_000 }, now)
+  assert.deepEqual(scheduling.limits('shared', 4, now), { cap: 1, until: now + 1_000 })
+  assert.equal(scheduling.limits('other', 4, now).cap, 4)
+  scheduling.observe({ ...sample, at: now + 500, outcome: 'ok' }, now + 500)
+  for (let count = 1; count <= 12; count++) {
+    const at = now + 1_000 + count
+    scheduling.observe({ ...sample, at, outcome: 'ok' }, at)
+    assert.equal(scheduling.limits('shared', 4, at).cap, 1 + Math.floor(count / 4))
+  }
+  assert.equal(scheduling.speed('model', 'analysis', now + 2_000), 1_000)
+  assert.equal(scheduling.speed('model', 'code', now + 2_000), undefined)
+})
+
+test('tuning gate measures all spend and rejects acceptance, p95 or rate-limit regressions', () => {
+  const report = (overrides: object = {}) => ({ intervalMs: 25_000, repeat: 20,
+    results: Array.from({ length: 20 }, (_, i) => ({ mode: 'lmo', sample: 'sample', accepted: i !== 0,
+      elapsedMs: 1_000, primaryTokens: 200, rateLimitEvents: 0, ...(i === 0 ? {} : overrides) })) })
+  assert.equal(compareReports(report(), report({ primaryTokens: 180 })).eligible, true)
+  assert.equal(compareReports(report(), report({ primaryTokens: 180, elapsedMs: 1_001 })).eligible, false)
+  assert.equal(compareReports(report(), report({ primaryTokens: 180, rateLimitEvents: 1 })).eligible, false)
+  const losesDelivery = report({ primaryTokens: 180 })
+  losesDelivery.results[1].accepted = false
+  assert.equal(compareReports(report(), losesDelivery).reason, 'acceptance_regression')
+  const incomplete = report()
+  incomplete.results.pop()
+  assert.throws(() => compareReports(incomplete, report()), /at least 20/)
 })
 
 test('dispatches two jobs concurrently with a single worker model and cancels in-flight requests', async () => {

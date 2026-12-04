@@ -6,6 +6,7 @@ import { Gateway, GatewayError, usageFrom } from './gateway.ts'
 import { IsolatedWorkspace, codeAgent, projectPath, type Patch } from './workspace.ts'
 import { type Endpoint, type Model, type Pool } from './config.ts'
 import type { WorkerCompletion } from './metering.ts'
+import { identity, Scheduling, type Observation, type Outcome } from './scheduling.ts'
 
 export type Job = { kind: 'analysis' | 'code'; objective: string; input?: string; paths?: string[] }
 export type Turn = { session: string; turn: number; signal: AbortSignal; cwd?: string; include: Set<string> }
@@ -15,11 +16,12 @@ export type Activity = {
   title?: string; model?: string; attempt: number; queuedAt: number; startedAt?: number; elapsedMs?: number; error?: string; files?: string[]
   usage?: { inputTokens: number; outputTokens: number; totalTokens?: number }
   rollbackId?: string
+  queueMs?: number; parallelLimit?: number
 }
 type Entry = Activity & { pool: Pool; owner: Turn; job: Job; abort: AbortController; deadline: number; patch?: Patch; output?: string }
+type StoredActivity = Activity & { samples?: Observation[] }
 
 const active = new Set<Status>(['queued', 'running', 'retrying'])
-const routeKey = (model: Model, pool: Pool) => `${endpointOf(model, pool).baseURL}/${model.id}`
 const endpointOf = (model: Model, pool: Pool): Endpoint => pool.endpoints.find(entry => entry.id === model.endpoint)!
 
 function validInlineFix(objective: string, material: string, output: string) {
@@ -36,6 +38,8 @@ export class Tasks {
   private readonly history = new Map<string, Activity>()
   private readonly inFlight = new Map<string, string>()
   private readonly cooldown = new Map<string, number>()
+  private readonly scheduling = new Scheduling()
+  private readonly observations = new Map<string, Observation[]>()
   private readonly dedup = new Map<string, string[]>()
   private pending = Promise.resolve()
   private timer?: ReturnType<typeof setTimeout>
@@ -53,8 +57,13 @@ export class Tasks {
     if (!Array.isArray(rows)) throw new Error('Invalid LMO activity history')
     for (const row of rows.slice(-400)) {
       if (typeof row?.id !== 'string' || typeof row?.session !== 'string') continue
-      this.history.set(row.id, active.has(row.status) ? { ...row, status: 'interrupted', error: 'RESTART' } : row)
+      const { samples, ...activity } = row as StoredActivity
+      this.history.set(row.id, active.has(activity.status) ? { ...activity, status: 'interrupted', error: 'RESTART' } : activity)
+      if (Array.isArray(samples)) this.observations.set(row.id, samples.slice(-3).filter(sample =>
+        sample && typeof sample.gateway === 'string' && typeof sample.route === 'string' && Number.isFinite(sample.at)))
     }
+    const now = Date.now()
+    for (const sample of [...this.observations.values()].flat().sort((a, b) => a.at - b.at)) this.scheduling.observe(sample, now)
   }
 
   dispatch(owner: Turn, call: string, jobs: Job[], pool: Pool) {
@@ -113,11 +122,12 @@ export class Tasks {
 
   async collect(owner: Turn, ids: string[], signal: AbortSignal, wait: boolean, takeover: boolean) {
     const entries = this.get(owner, ids)
-    const waitSignal = AbortSignal.any([signal, AbortSignal.timeout(wait ? 25_000 : 1)])
+    const waitSignal = AbortSignal.any([signal, owner.signal, AbortSignal.timeout(60_000)])
     while (wait && entries.some(item => active.has(item.status)) && !waitSignal.aborted) {
       await delay(150, undefined, { signal: waitSignal }).catch(() => {})
     }
     signal.throwIfAborted()
+    owner.signal.throwIfAborted()
     return entries.map(entry => {
       if (takeover && ['failed', 'expired'].includes(entry.status)) {
         entry.phase = 'takeover'
@@ -154,6 +164,28 @@ export class Tasks {
 
   forCall(call: string) { return [...this.history.values()].filter(row => row.call === call) }
 
+  workerPoolUnderPressure(pool: Pool) {
+    if (!pool.adaptive) return false
+    const now = Date.now()
+    const running = [...this.inFlight.values()]
+    return pool.workers.every(worker => {
+      const endpoint = endpointOf(worker, pool)
+      const gateway = identity(endpoint.baseURL)
+      const { cap, until } = this.scheduling.limits(gateway, pool.parallel, now)
+      return Math.max(until, this.cooldown.get(endpoint.baseURL) ?? 0) > now
+        || running.filter(key => key.startsWith(gateway + ':')).length >= cap
+        || running.length >= pool.parallel
+    })
+  }
+
+  primaryRateLimit(endpoint: Endpoint, retryAfter?: number) {
+    if (this.disposed) return
+    const gateway = identity(endpoint.baseURL)
+    this.scheduling.observe({ gateway, route: gateway, kind: 'lead', outcome: 'RATE_LIMIT',
+      at: Date.now(), elapsedMs: 0, retryAfter })
+    this.pump()
+  }
+
   cancel(session: string, turn?: number) {
     for (const entry of this.entries.values()) {
       if (entry.session !== session || turn !== undefined && entry.turn !== turn || !active.has(entry.status)) continue
@@ -176,8 +208,10 @@ export class Tasks {
   flush() { return this.pending }
 
   private publish(entry: Entry): Activity {
-    const { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs, error, files, usage, rollbackId } = entry
-    const projection = { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs, error, files, usage, rollbackId }
+    const { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs, error,
+      files, usage, rollbackId, queueMs, parallelLimit } = entry
+    const projection = { id, session, turn, call, kind, status, phase, title, model, attempt, queuedAt, startedAt, elapsedMs,
+      error, files, usage, rollbackId, queueMs, parallelLimit }
     const row = Object.fromEntries(Object.entries(projection).filter(([, value]) => value !== undefined)) as Activity
     this.history.set(id, row)
     while (this.history.size > 400) {
@@ -185,6 +219,7 @@ export class Tasks {
       if (!first) break
       this.history.delete(first.id)
       this.entries.delete(first.id)
+      this.observations.delete(first.id)
     }
     this.persist()
     return row
@@ -193,7 +228,7 @@ export class Tasks {
   private persist() {
     if (this.store) {
       const path = this.store
-      const content = JSON.stringify([...this.history.values()])
+      const content = JSON.stringify([...this.history.values()].map(row => ({ ...row, samples: this.observations.get(row.id) })))
       this.pending = this.pending.catch(() => {}).then(async () => {
         await mkdir(dirname(path), { recursive: true })
         const temp = path + '.tmp'
@@ -226,28 +261,37 @@ export class Tasks {
         continue
       }
       if (this.inFlight.size >= entry.pool.parallel) continue
-      const available = entry.pool.workers.filter(candidate => {
-        const until = this.cooldown.get(endpointOf(candidate, entry.pool).baseURL) ?? 0
-        if (until > now) { wake = Math.min(wake, until); return false }
-        return true
+      const running = [...this.inFlight.values()]
+      const available = entry.pool.workers.flatMap(model => {
+        const endpoint = endpointOf(model, entry.pool)
+        const gateway = identity(endpoint.baseURL)
+        const route = identity(endpoint.baseURL, model.id)
+        const adaptive = entry.pool.adaptive !== false
+        const limits = adaptive ? this.scheduling.limits(gateway, entry.pool.parallel, now) : { cap: entry.pool.parallel, until: 0 }
+        const until = Math.max(this.cooldown.get(endpoint.baseURL) ?? 0, limits.until)
+        if (until > now) { wake = Math.min(wake, until); return [] }
+        if (running.filter(key => key.startsWith(gateway + ':')).length >= limits.cap) return []
+        return [{ model, gateway, route, cap: limits.cap, load: running.filter(key => key === gateway + ':' + route).length,
+          speed: adaptive ? this.scheduling.speed(route, entry.kind, now) : undefined }]
       })
-      const load = (candidate: Model) => [...this.inFlight.values()].filter(key => key === routeKey(candidate, entry.pool)).length
-      const worker = available.sort((a, b) => load(a) - load(b))[0]
-      if (worker) void this.run(entry, worker)
+      // Give unmeasured routes a chance to collect a baseline before favoring a faster route.
+      const worker = available.sort((a, b) => a.load - b.load || (a.speed ?? 0) - (b.speed ?? 0))[0]
+      if (worker) void this.run(entry, worker.model, worker.gateway, worker.route, worker.cap)
     }
     if (Number.isFinite(wake)) this.timer = setTimeout(() => this.pump(), Math.max(1, wake - Date.now()))
   }
 
-  private async run(entry: Entry, worker: Model) {
+  private async run(entry: Entry, worker: Model, gateway: string, route: string, cap: number) {
     const signal = AbortSignal.any([entry.abort.signal, entry.owner.signal, AbortSignal.timeout(
       Math.max(1, Math.min(75_000, entry.deadline - Date.now()))
     )])
     const endpoint = endpointOf(worker, entry.pool)
-    const route = routeKey(worker, entry.pool)
-    this.inFlight.set(entry.id, route)
+    this.inFlight.set(entry.id, gateway + ':' + route)
     entry.model = worker.id
     entry.attempt++
     entry.startedAt = Date.now()
+    if (entry.attempt === 1) entry.queueMs = entry.startedAt - entry.queuedAt
+    entry.parallelLimit = cap
     entry.status = 'running'
     this.publish(entry)
     try {
@@ -294,6 +338,7 @@ export class Tasks {
         entry.output = response.message.content
       }
       signal.throwIfAborted()
+      this.observeAttempt(entry, gateway, route, 'ok')
       this.terminal(entry, 'succeeded')
     } catch (error: any) {
       if (!active.has(entry.status)) return
@@ -301,22 +346,37 @@ export class Tasks {
       const temporary = error instanceof GatewayError && error.retryable || signal.aborted
       const code = error instanceof GatewayError ? error.code : signal.aborted ? 'TIMEOUT'
         : typeof error?.message === 'string' && /^LMO_[A-Z_]+(?:: .+)?$/.test(error.message) ? error.message : 'WORKER_FAILED'
+      if (!cancelled && (code === 'RATE_LIMIT' || code === 'TIMEOUT')) {
+        this.observeAttempt(entry, gateway, route, code, error instanceof GatewayError ? error.retryAfter : undefined)
+      }
       if (!cancelled && temporary && entry.attempt < 3 && Date.now() < entry.deadline) {
         const jitter = Math.round(Math.random() * 250)
         const cooldown = error instanceof GatewayError && error.retryAfter ? error.retryAfter
           : code === 'RATE_LIMIT' ? 2500 : 500 * 2 ** (entry.attempt - 1)
-        this.cooldown.set(endpoint.baseURL, Date.now() + cooldown + jitter)
+        this.cooldown.set(endpoint.baseURL, Math.max(this.cooldown.get(endpoint.baseURL) ?? 0, Date.now() + cooldown + jitter))
         entry.error = code
         entry.status = 'retrying'
         this.publish(entry)
       } else {
-        if (code === 'RATE_LIMIT') this.cooldown.set(endpoint.baseURL, Date.now() + 2500)
+        if (!cancelled && code === 'RATE_LIMIT') {
+          this.cooldown.set(endpoint.baseURL, Math.max(this.cooldown.get(endpoint.baseURL) ?? 0,
+            Date.now() + (error instanceof GatewayError ? error.retryAfter ?? 2500 : 2500)))
+        }
         this.terminal(entry, cancelled ? 'cancelled' : signal.aborted ? 'expired' : 'failed', cancelled ? 'CANCELLED' : code)
       }
     } finally {
       this.inFlight.delete(entry.id)
       this.pump()
     }
+  }
+
+  private observeAttempt(entry: Entry, gateway: string, route: string, outcome: Outcome, retryAfter?: number) {
+    const at = Date.now()
+    const sample = { gateway, route, kind: entry.kind, outcome, at, elapsedMs: at - entry.startedAt!, retryAfter }
+    const records = this.observations.get(entry.id) ?? []
+    records.push(sample)
+    this.observations.set(entry.id, records)
+    this.scheduling.observe(sample, at)
   }
 
   private addUsage(entry: Entry, value: unknown) {

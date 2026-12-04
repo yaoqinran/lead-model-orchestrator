@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
       const [endpoints, setEndpoints] = useState([endpoint('internal')])
       const [models, setModels] = useState([modelRow('internal', true), modelRow('internal')])
       const [parallel, setParallel] = useState(2)
+      const [adaptive, setAdaptive] = useState(true)
       const [knownKeys, setKnownKeys] = useState({})
       const [imports, setImports] = useState([])
       const [selectedImport, selectImport] = useState('')
@@ -65,6 +66,7 @@ window.__ModuleLoader__.load({
             setEndpoints(view.pool.endpoints.map((value: any) => ({ ...value, key: '', found: [] })))
             setModels([{ ...view.pool.primary, master: true }, ...view.pool.workers.map((row: any) => ({ ...row, master: false }))])
             setParallel(view.pool.parallel)
+            setAdaptive(view.pool.adaptive !== false)
             setKnownKeys(Object.fromEntries(view.pool.endpoints.map((row: any) => [
               row.id, view.credentials[row.id] ? row.baseURL : null,
             ])))
@@ -123,7 +125,7 @@ window.__ModuleLoader__.load({
           const { master, ...primary } = models.find((row: any) => row.master) ?? {}
           const workers = models.filter((row: any) => !row.master).map(({ master, ...row }: any) => row)
           const keys = Object.fromEntries(endpoints.filter((row: any) => row.key).map((row: any) => [row.id, row.key]))
-          const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel }
+          const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel, adaptive }
           const result = await api('save', { data: { pool, keys } })
           setKnownKeys(Object.fromEntries(result.pool.endpoints.map((row: any) => [row.id, row.baseURL])))
           setEndpoints((rows: any[]) => rows.map(row => ({ ...row, key: '' })))
@@ -209,8 +211,10 @@ window.__ModuleLoader__.load({
             action(t('添加模型', 'Add model'), () => setModels((list: any[]) => [...list, modelRow(endpoints[0].id, !list.length)]),
               models.length >= 17 || !endpoints.length)),
           h('div', { style: header },
-            input(t('次模型并发', 'Worker concurrency'), { type: 'number', min: 1, max: 4, value: parallel,
+            input(t('次模型并发上限', 'Worker concurrency limit'), { type: 'number', min: 1, max: 4, value: parallel,
               onChange: (e: any) => setParallel(Number(e.target.value)) }),
+            h('label', null, h('input', { type: 'checkbox', checked: adaptive,
+              onChange: (e: any) => setAdaptive(e.target.checked) }), ' ', t('自适应调度', 'Adaptive scheduling')),
             h('button', { type: 'button', style: accent, onClick: () => void save(),
               disabled: !!busy || loading || models.length < 2 || models.some((row: any) => !row.id) },
               busy === 'save' ? t('检查连接中…', 'Checking connection…') : t('测试并保存', 'Test and save'))),
@@ -254,6 +258,8 @@ window.__ModuleLoader__.load({
             h('strong', null, row.model || t('待分配', 'Awaiting assignment')),
             ` · ${label[row.status] ?? row.status}`,
             row.attempt ? ` · ${t('尝试', 'Attempt')} ${row.attempt}` : '',
+            row.queueMs === undefined ? '' : ` · ${t('首次排队', 'Initial queue')} ${(row.queueMs / 1000).toFixed(1)} s`,
+            row.parallelLimit === undefined ? '' : ` · ${t('并发上限', 'Concurrency limit')} ${row.parallelLimit}`,
             row.elapsedMs === undefined ? '' : ` · ${(row.elapsedMs / 1000).toFixed(1)} s`,
             row.usage?.totalTokens === undefined ? '' : ` · ${row.usage.totalTokens.toLocaleString()} tok`,
             row.phase ? ' · ' + phase[row.phase] : '', row.error ? ' · ' + row.error : '',

@@ -1,4 +1,4 @@
-import { MODEL, ROUTE, type Pool } from './config.ts'
+import { MODEL, ROUTE, type Endpoint, type Pool } from './config.ts'
 import { Gateway, GatewayError, modelIdFrom, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
 import { fromHarness } from './host-sdk.ts'
 
@@ -29,7 +29,8 @@ export function harnessMessages(messages: readonly any[], system?: string): Wire
 }
 
 export class LeadRoute extends LlmAdapter {
-  constructor(private readonly pool: () => Pool | undefined, private readonly gateway: Gateway) { super() }
+  constructor(private readonly pool: () => Pool | undefined, private readonly gateway: Gateway,
+    private readonly onRateLimit: (endpoint: Endpoint, retryAfter?: number) => void = () => {}) { super() }
 
   providerInfo() { return { id: ROUTE, name: 'LMO' } }
   providerRetryPolicy() {
@@ -118,6 +119,9 @@ export class LeadRoute extends LlmAdapter {
         replayState: { response: { responseModel } } }
     } catch (error) {
       if (options.signal?.aborted) throw options.signal.reason
+      if (pool.adaptive && error instanceof GatewayError && error.code === 'RATE_LIMIT') {
+        this.onRateLimit(endpoint, error.retryAfter)
+      }
       if (blocks.size) {
         throw new LlmError('LMO primary stream stopped after output began', 'LMO_STREAM_INTERRUPTED')
       }

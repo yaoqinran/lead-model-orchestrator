@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -75,10 +76,12 @@ function percentile(values, p) {
 const summary = Object.fromEntries(Object.keys(modes).map(mode => {
   const rows = results.filter(row => row.mode === mode)
   const accepted = rows.filter(row => row.accepted)
+  const primaryTokens = rows.some(row => row.primaryTokens === null) ? null : rows.reduce((sum, row) => sum + row.primaryTokens, 0)
   return [mode, { attempted: rows.length, accepted: accepted.length,
     firstTokenP95Ms: percentile(accepted.map(row => row.firstTokenMs), .95),
     deliveryP95Ms: percentile(accepted.map(row => row.elapsedMs), .95),
-    primaryTokens: rows.some(row => row.primaryTokens === null) ? null : rows.reduce((sum, row) => sum + row.primaryTokens, 0),
+    primaryTokens, primaryTokensPerAccepted: primaryTokens === null || !accepted.length ? null : primaryTokens / accepted.length,
     rateLimitEvents: rows.reduce((sum, row) => sum + row.rateLimitEvents, 0) }]
 }))
-console.log(JSON.stringify({ intervalMs, repeat, summary, results }, null, 2))
+const sampleDigest = createHash('sha256').update(JSON.stringify(samples)).digest('hex')
+console.log(JSON.stringify({ intervalMs, repeat, sampleDigest, summary, results }, null, 2))
