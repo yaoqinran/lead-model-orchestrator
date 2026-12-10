@@ -2,6 +2,34 @@
 
 LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可校验的子任务交给 Qwen。独立 CLI 与 Codex、Claude Code、Gemini CLI 的 MCP 接入使用同一套任务契约与 SQLite 状态。
 
+LMO is a DeepSeek Harness plugin for lead-worker model collaboration, source evidence extraction, isolated code patches, and live model activity. It also includes a standalone Python CLI and MCP server. Licensed under [MIT](LICENSE).
+
+## 插件下载与公开安装
+
+已验证版本为 **LMO 1.3.13 / DSH 0.2.2-rc.5 / Windows 桌面端**。其他 DSH 版本尚未验证，兼容范围保留为已测试版本。
+
+推荐从 [Release](https://github.com/yaoqinran/lead-model-orchestrator/releases/tag/v1.3.13) 下载 `dsh-lmo-1.3.13.tgz`，在 DSH「插件 → 添加插件」中选择安装包并立即启用。无需 Python，也无需本地编译；校验值见同页 `SHA256SUMS-1.3.13.txt`。
+
+安装本地下载的包也可使用 CLI：
+
+```powershell
+dsh plugin --profile desktop add ./dsh-lmo-1.3.13.tgz
+```
+
+社区目录还可通过 GitHub 安装当前默认分支。下面的路径由根目录 `package.json` 提供，源码构建要求 Node.js 24：
+
+```powershell
+dsh plugin --profile desktop add github:yaoqinran/lead-model-orchestrator
+```
+
+GitHub 安装通过 `prepare` 构建入口。pnpm 若要求批准构建，请先审查源码，按 DSH 显示的准确包键配置 `allowBuilds`，再重试。需要固定源码时使用 `github:yaoqinran/lead-model-orchestrator#<commit-sha>`；`v1.3.13` 标签早于根目录安装入口，安装该冻结版本请使用 Release 附件。
+
+当前包名 `@local/dsh-lmo` 只用于 DSH 包解析，未发布到 npm。插件入口仍在 `plugins/dsh-lmo`；Python CLI / MCP 的搭建方法见下文。
+
+插件可以读取当前授权范围内的源码，并把任务材料发送到用户配置的模型 API；代码补丁经主模型审查后按当前会话权限应用。仅预览时禁止应用与回退写入。API 凭据由 Harness 凭据服务保存。evidence 锚点通过校验不代表语义已验证，交付仍需复核。
+
+本仓库已冻结功能优化。小样本验证不能证明多模型性能收益，并发、P95 和吞吐量尚未验收，详见 [优化记录](OPTIMIZATION.md)。
+
 ## DeepSeek Harness 桌面端
 
 要在日常对话中使用 LMO，请安装 [Harness 插件](plugins/dsh-lmo/README.md)。在「设置 → 模型 → LMO」配置主、次模型，在聊天框下方选择 **LMO-1.3**。次模型实际执行的任务会显示在同一轮的「LMO · 次模型活动」中。插件适配 Harness `0.2.2-rc.5` 和 OpenAI Chat Completions。

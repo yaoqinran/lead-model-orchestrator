@@ -1,0 +1,32 @@
+{
+  "name": "@local/dsh-lmo",
+  "version": "1.3.13",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness plugin for lead-worker model orchestration, source evidence, isolated code patches, and live model activity.",
+  "license": "MIT",
+  "author": "yaoqinran",
+  "repository": { "type": "git", "url": "git+https://github.com/yaoqinran/lead-model-orchestrator.git" },
+  "homepage": "https://github.com/yaoqinran/lead-model-orchestrator#readme",
+  "bugs": { "url": "https://github.com/yaoqinran/lead-model-orchestrator/issues" },
+  "keywords": ["dsh-plugin", "deepseek-harness", "model-orchestration", "multi-model", "code-assistant", "source-evidence"],
+  "engines": { "node": ">=24", "dsh": "0.2.2-rc.5" },
+  "exports": {
+    ".": "./plugins/dsh-lmo/lib/index.js",
+    "./client": "./plugins/dsh-lmo/lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./plugins/dsh-lmo/locale/*.json",
+    "./icon": "./plugins/dsh-lmo/icon.svg"
+  },
+  "files": ["plugins/dsh-lmo/lib", "plugins/dsh-lmo/locale", "plugins/dsh-lmo/cordis.patch.yml", "plugins/dsh-lmo/icon.svg", "plugins/dsh-lmo/README.md", "LICENSE", "README.md"],
+  "dsh": {
+    "bundle": { "patch": "./plugins/dsh-lmo/cordis.patch.yml" },
+    "client": { "platform": "web", "immediately": true, "inject": ["slots"] }
+  },
+  "scripts": {
+    "build": "npm run build --prefix plugins/dsh-lmo",
+    "prepare": "npm run build",
+    "check:package": "node scripts/check-dsh-package.mjs"
+  },
+  "devDependencies": { "esbuild": "0.28.2" }
+}
