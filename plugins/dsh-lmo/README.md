@@ -1,5 +1,7 @@
 # DeepSeek Harness 的 LMO 插件
 
+[简体中文](README.md) | [English](README.en.md)
+
 在 Harness 的模型选择器中选中 **LMO-1.3** 后，主模型继续使用原生流式对话。主模型可以把独立任务交给次模型，读取并审查结果，再完成交付。插件适配 Windows 桌面端 `0.2.2-rc.5`，使用 OpenAI Chat Completions。
 
 ## 安装和设置

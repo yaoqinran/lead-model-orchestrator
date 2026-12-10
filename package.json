@@ -18,7 +18,7 @@
     "./locale/*.json": "./plugins/dsh-lmo/locale/*.json",
     "./icon": "./plugins/dsh-lmo/icon.svg"
   },
-  "files": ["plugins/dsh-lmo/lib", "plugins/dsh-lmo/locale", "plugins/dsh-lmo/cordis.patch.yml", "plugins/dsh-lmo/icon.svg", "plugins/dsh-lmo/README.md", "LICENSE", "README.md"],
+  "files": ["plugins/dsh-lmo/lib", "plugins/dsh-lmo/locale", "plugins/dsh-lmo/cordis.patch.yml", "plugins/dsh-lmo/icon.svg", "plugins/dsh-lmo/README.md", "plugins/dsh-lmo/README.en.md", "LICENSE", "README.md", "README.en.md"],
   "dsh": {
     "bundle": { "patch": "./plugins/dsh-lmo/cordis.patch.yml" },
     "client": { "platform": "web", "immediately": true, "inject": ["slots"] }

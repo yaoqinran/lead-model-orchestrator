@@ -1,8 +1,10 @@
 # LMO
 
+[简体中文](README.md) | [English](README.en.md)
+
 LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可校验的子任务交给 Qwen。独立 CLI 与 Codex、Claude Code、Gemini CLI 的 MCP 接入使用同一套任务契约与 SQLite 状态。
 
-LMO is a DeepSeek Harness plugin for lead-worker model collaboration, source evidence extraction, isolated code patches, and live model activity. It also includes a standalone Python CLI and MCP server. Licensed under [MIT](LICENSE).
+LMO 提供 DeepSeek Harness 主次模型协作插件、源码证据提取、隔离代码补丁和实时模型活动显示，并包含独立 Python CLI 与 MCP 服务。使用 [MIT 许可证](LICENSE)。
 
 ## 插件下载与公开安装
 
