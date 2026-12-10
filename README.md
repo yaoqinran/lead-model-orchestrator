@@ -1,10 +1,10 @@
 # LMO
 
-LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可校验的子任务交给 Qwen。独立 CLI 和 Codex MCP 使用同一套任务契约与 SQLite 状态。
+LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可校验的子任务交给 Qwen。独立 CLI 与 Codex、Claude Code、Gemini CLI 的 MCP 接入使用同一套任务契约与 SQLite 状态。
 
 ## DeepSeek Harness 桌面端
 
-要在日常对话中使用 LMO，请安装 [Harness 插件](plugins/dsh-lmo/README.md)。在「设置 → 模型 → LMO」配置主、次模型，在聊天框下方选择 **LMO**。次模型实际执行的任务会显示在同一轮的「LMO · 次模型活动」中。首版适配 Harness `0.2.2-rc.5` 和 OpenAI Chat Completions。
+要在日常对话中使用 LMO，请安装 [Harness 插件](plugins/dsh-lmo/README.md)。在「设置 → 模型 → LMO」配置主、次模型，在聊天框下方选择 **LMO-1.3**。次模型实际执行的任务会显示在同一轮的「LMO · 次模型活动」中。插件适配 Harness `0.2.2-rc.5` 和 OpenAI Chat Completions。
 
 ## 本机搭建
 
@@ -47,7 +47,7 @@ uv run --locked lmo bench bench/pilot.json --modes primary fixed --repeat 1 --wa
 
 这组少量样本适合验证流程。性能比较需要扩大样本，并复现实际任务长度和到达率。
 
-## Codex 接入
+## MCP 客户端接入
 
 为本机服务生成随机令牌。用从同一个 PowerShell 会话启动的 Codex CLI 继承该令牌，或通过你的本机环境变量管理方式向 Codex 提供同一令牌。
 
@@ -60,7 +60,21 @@ uv run --locked lmo prepare bench/sample.md --chunk-chars 230
 uv run --locked lmo serve
 ```
 
-启动后在已信任的项目中用 `codex mcp list` 检查 `lmo`。提供 `prepare` 返回的作业 ID 和输入引用，让 Codex 使用 `master-orchestrator` Skill，先查询容量，再派发任务并核对结果。用 `.\scripts\sync-codex.ps1 restore` 恢复接入前的项目配置。MCP 只绑定 `127.0.0.1`。若要让 Codex 自身使用内网 DeepSeek，模型提供方需要兼容 Codex 的 Responses 流程，须在实际客户端单独验收。
+也可以用统一命令配置项目级 MCP。以下示例中的客户端可换成 `codex` 或 `gemini-cli`。
+
+```powershell
+uv run --locked lmo --config config/gateway.local.yaml mcp-config claude-code preview --project .
+uv run --locked lmo --config config/gateway.local.yaml mcp-config claude-code apply --project .
+uv run --locked lmo --config config/gateway.local.yaml mcp-config claude-code restore --project .
+```
+
+| 客户端 | 项目配置 | 检查连接 |
+|---|---|---|
+| Codex | `.codex/config.toml`，并安装 `master-orchestrator` Skill | `codex mcp list` |
+| Claude Code | `.mcp.json` | `claude mcp list` |
+| Gemini CLI | `.gemini/settings.json` | `gemini mcp list` |
+
+从能读取同一令牌环境变量的终端打开客户端，并在项目中按提示批准该 MCP。配置文件引用环境变量，应用和恢复保留其他服务器条目。MCP 绑定 `127.0.0.1`。提供 `prepare` 返回的作业 ID 和输入引用，让客户端先查容量，再派发任务并核对结果。Codex 可通过 `master-orchestrator` Skill 执行这套流程。对话模型由各客户端的模型设置决定。
 
 使用带会话界面的 MCP 客户端时，可以要求它「在派发后和状态变化时简报子任务 ID、状态和实际模型，最后汇报终审结果」。工具卡片和中间消息的显示方式由客户端决定。
 

@@ -12,7 +12,7 @@ from uvicorn import Config, Server
 
 from lmo.config import load_settings
 from lmo.doctor import check_models
-from lmo.harness import sync_codex
+from lmo.harness import CLIENT_CONFIGS, sync_mcp_config
 from lmo.mcp_server import build_app
 from lmo.orchestrator.contracts import LMOError
 from lmo.orchestrator.service import Service
@@ -62,9 +62,11 @@ def parser():
             )
     status = commands.add_parser("status")
     status.add_argument("run_id")
-    sync = commands.add_parser("codex")
-    sync.add_argument("action", choices=["preview", "apply", "restore"])
-    sync.add_argument("--project", type=Path, default=Path.cwd())
+    syncs = [commands.add_parser("codex"), commands.add_parser("mcp-config", help="Configure a project's MCP client.")]
+    syncs[-1].add_argument("client", choices=("codex", *CLIENT_CONFIGS))
+    for sync in syncs:
+        sync.add_argument("action", choices=["preview", "apply", "restore"])
+        sync.add_argument("--project", type=Path, default=Path.cwd())
     bench = commands.add_parser("bench")
     bench.add_argument("manifest", type=Path)
     bench.add_argument("--concurrency", type=int, default=1)
@@ -99,8 +101,9 @@ async def execute(args):
     if not matches or (args.actor and len(matches) != 1):
         raise LMOError("INVALID_ACTOR", "specify a unique configured actor")
     who = matches[0]
-    if args.command == "codex":
-        print(sync_codex(args.project.resolve(), settings, who, args.action))
+    if args.command in ("codex", "mcp-config"):
+        client = getattr(args, "client", "codex")
+        print(sync_mcp_config(args.project.resolve(), settings, who, client, args.action))
         return 0
     async with Gateway() as gateway:
         if args.command == "doctor":

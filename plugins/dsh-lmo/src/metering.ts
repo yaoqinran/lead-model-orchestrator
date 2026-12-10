@@ -1,5 +1,6 @@
 import { Gateway, usageFrom } from './gateway.ts'
 import type { Endpoint, Model } from './config.ts'
+import type { ModelActivity } from './model-activity.ts'
 
 type Complete = Gateway['complete']
 type Response = Awaited<ReturnType<Complete>>
@@ -7,7 +8,7 @@ type MeteredOptions = Pick<NonNullable<Parameters<Complete>[4]>, 'tools' | 'maxT
 export type WorkerCompletion = (sessionId: string, endpoint: Endpoint, model: Model,
   messages: Parameters<Complete>[2], signal: AbortSignal, options: MeteredOptions) => Promise<Response>
 
-export function meterWorkerCalls(ctx: any, gateway: Gateway): WorkerCompletion {
+export function meterWorkerCalls(ctx: any, gateway: Gateway, activity?: ModelActivity): WorkerCompletion {
   return async (sessionId, endpoint, model, messages, signal, options) => {
     let result: Response | undefined
     // Run the auxiliary request under the same Host hook used by LlmRuntime.
@@ -17,11 +18,14 @@ export function meterWorkerCalls(ctx: any, gateway: Gateway): WorkerCompletion {
       sessionId, signal, purpose: 'lmo-worker', maxTokens: options.maxTokens,
     }, async function* () {
       let usage: ReturnType<typeof usageFrom>
+      const running = activity?.begin(sessionId, 'worker', model.id)
       try {
         result = await gateway.complete(endpoint, model.id, messages, signal, {
-          ...options, thinking: false, onUsage: value => { usage = usageFrom(value) },
+          ...options, thinking: false, onUsage: value => { usage = usageFrom(value) }, onPacket: running?.observe,
+          onDispatch: running?.dispatched,
         })
       } finally {
+        running?.end()
         if (usage) yield { type: 'usage', usage }
       }
       yield { type: 'finish', reason: { kind: 'stop' },

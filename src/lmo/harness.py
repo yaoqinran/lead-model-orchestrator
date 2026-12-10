@@ -1,4 +1,4 @@
-"""Preview, apply, and restore the project-local Codex configuration."""
+"""Preview, apply, and restore project-local MCP client configuration."""
 
 import difflib
 import json
@@ -12,6 +12,11 @@ from tomlkit.items import Table
 
 from lmo.orchestrator.contracts import LMOError
 from lmo.orchestrator.workflow import skill_text
+
+CLIENT_CONFIGS = {
+    "claude-code": Path(".mcp.json"),
+    "gemini-cli": Path(".gemini/settings.json"),
+}
 
 
 def atomic_write(path: Path, content: str):
@@ -142,3 +147,70 @@ def sync_codex(root, settings, principal, action):
         backup.unlink(missing_ok=True)
         raise
     return "Applied the project Codex configuration and Skill. A local restore snapshot is available."
+
+
+def parse_mcp_json(text):
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    try:
+        document = {} if text is None else json.loads(text.removeprefix("\ufeff"), object_pairs_hook=unique_fields)
+    except ValueError:
+        raise LMOError("CONFIG_PARSE", "project MCP configuration is not valid JSON with unique keys") from None
+    if not isinstance(document, dict) or not isinstance(document.get("mcpServers", {}), dict):
+        raise LMOError("CONFIG_CONFLICT", "project configuration or mcpServers is not an object")
+    return document
+
+
+def sync_mcp_config(root, settings, principal, client, action):
+    if client == "codex":
+        return sync_codex(root, settings, principal, action)
+    target = root / CLIENT_CONFIGS[client]
+    backup = target.with_name(target.name + ".lmo-backup.json")
+    current = read_optional(target)
+    document = parse_mcp_json(current)
+    had_servers = "mcpServers" in document
+    servers = document.setdefault("mcpServers", {})
+    existing = servers.get("lmo")
+    state = json.loads(backup.read_text(encoding="utf-8")) if backup.is_file() else None
+    if action == "restore":
+        if state is None:
+            raise LMOError("NO_BACKUP", "no LMO configuration backup exists")
+        if "lmo" in servers:
+            if existing != state["entry"]:
+                raise LMOError("CONFIG_CONFLICT", "the managed LMO entry was changed after apply")
+            del servers["lmo"]
+            if not servers and not state["had_servers"]:
+                del document["mcpServers"]
+            restored = None if state["created_file"] and not document else json.dumps(
+                document, ensure_ascii=False, indent=2
+            ) + "\n"
+            write_optional(target, restored)
+        backup.unlink()
+        return f"Restored the project {client} MCP configuration."
+
+    url = f"http://127.0.0.1:{settings.port}/mcp"
+    headers = {"Authorization": "Bearer ${" + principal.token_env + "}"}
+    entry = ({"type": "http", "url": url} if client == "claude-code" else {"httpUrl": url}) | {"headers": headers}
+    if state is not None:
+        if existing == entry == state["entry"]:
+            return f"The project {client} MCP configuration already matches."
+        raise LMOError("CONFIG_CONFLICT", "restore the previous LMO configuration before changing it")
+    if "lmo" in servers:
+        raise LMOError("CONFIG_CONFLICT", "the project already has an unmanaged mcpServers.lmo entry")
+    if action == "preview":
+        return f"{target}\n" + json.dumps({"mcpServers": {"lmo": entry}}, ensure_ascii=False, indent=2)
+    servers["lmo"] = entry
+    state = {"entry": entry, "created_file": current is None, "had_servers": had_servers}
+    atomic_write(backup, json.dumps(state, ensure_ascii=False))
+    try:
+        atomic_write(target, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        backup.unlink(missing_ok=True)
+        raise
+    return f"Applied the project {client} MCP configuration."

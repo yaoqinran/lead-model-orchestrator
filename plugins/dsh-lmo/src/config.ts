@@ -1,5 +1,8 @@
+import manifest from '../package.json' with { type: 'json' }
+
 export const ROUTE = 'lmo'
 export const MODEL = 'lmo'
+export const MODEL_LABEL = `LMO-${manifest.version.split('.').slice(0, 2).join('.')}`
 export const ENDPOINT_LIMIT = 8
 export const PROTOCOL = 'openai-completions'
 
@@ -7,7 +10,7 @@ export type Model = { id: string; endpoint: string; contextWindow: number }
 export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string }
 export const CODE_TIMEOUT_MINUTES = 15
 export const PRIMARY_MAX_TOKENS = 16_384
-export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean
+export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean; autoRoute: boolean
   codeTimeoutMinutes: number; primaryMaxTokens: number }
 
 export function asObject(input: unknown): Record<string, unknown> {
@@ -73,6 +76,8 @@ export function parsePool(input: unknown): Pool {
   if (typeof parallel !== 'number' || !Number.isInteger(parallel) || parallel < 1 || parallel > 4) {
     throw new Error('Concurrency must be between 1 and 4')
   }
+  const autoRoute = value.autoRoute ?? true
+  if (typeof autoRoute !== 'boolean') throw new Error('Invalid automatic routing setting')
   const adaptive = value.adaptive ?? true
   if (typeof adaptive !== 'boolean') throw new Error('Invalid adaptive scheduling setting')
   const codeTimeoutMinutes = value.codeTimeoutMinutes ?? CODE_TIMEOUT_MINUTES
@@ -83,7 +88,7 @@ export function parsePool(input: unknown): Pool {
   if (typeof primaryMaxTokens !== 'number' || !Number.isInteger(primaryMaxTokens) || primaryMaxTokens < 1024 || primaryMaxTokens > 32_768) {
     throw new Error('Invalid primary output token limit. Use 1024 to 32768.')
   }
-  return { endpoints, primary, workers, parallel, adaptive, codeTimeoutMinutes, primaryMaxTokens }
+  return { endpoints, primary, workers, parallel, adaptive, autoRoute, codeTimeoutMinutes, primaryMaxTokens }
 }
 
 export function importableProvider(id: string, displayName: string, value: unknown) {

@@ -4,14 +4,16 @@ import time
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from conftest import json_reply, mocked_gateway
 from starlette.testclient import TestClient
 from test_tasks import task
 
 from lmo import cli
 from lmo.bench import benchmark, comparison_table
-from lmo.harness import sync_codex
+from lmo.harness import sync_codex, sync_mcp_config
 from lmo.mcp_server import build_app
+from lmo.orchestrator.contracts import LMOError
 from lmo.orchestrator.service import Service
 from lmo.orchestrator.workflow import Workflow
 from lmo.providers.openai import Gateway
@@ -32,6 +34,40 @@ def test_codex_preview_apply_restore(settings, tmp_path):
     sync_codex(tmp_path, settings, me, "restore")
     assert "mcp_servers.lmo" not in path.read_text() and "mcp_servers.new" in path.read_text()
     assert "# keep this comment" in path.read_text()
+
+
+@pytest.mark.parametrize(("name", "relative", "url_field"), [
+    ("claude-code", ".mcp.json", "url"),
+    ("gemini-cli", ".gemini/settings.json", "httpUrl"),
+])
+def test_json_client_mcp_config(settings, tmp_path, name, relative, url_field):
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    before = {"mcpServers": {"other": {"headers": {"Authorization": "local-fixture-value"}}}}
+    path.write_text(json.dumps(before), encoding="utf-8")
+    me = settings.principals[0]
+    preview = sync_mcp_config(tmp_path, settings, me, name, "preview")
+    assert "local-fixture-value" not in preview
+    assert json.loads(path.read_text(encoding="utf-8")) == before
+    sync_mcp_config(tmp_path, settings, me, name, "apply")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    entry = doc["mcpServers"]["lmo"]
+    assert entry[url_field] == f"http://127.0.0.1:{settings.port}/mcp"
+    assert entry["headers"]["Authorization"] == "Bearer ${" + me.token_env + "}"
+    assert entry.get("type") == ("http" if name == "claude-code" else None)
+    backup = path.with_name(path.name + ".lmo-backup.json")
+    assert "local-fixture-value" not in backup.read_text(encoding="utf-8")
+    assert "already matches" in sync_mcp_config(tmp_path, settings, me, name, "apply")
+    doc["theme"] = "custom"
+    entry[url_field] = "http://127.0.0.1:9999/mcp"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(LMOError, match="changed after apply"):
+        sync_mcp_config(tmp_path, settings, me, name, "restore")
+    entry[url_field] = f"http://127.0.0.1:{settings.port}/mcp"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    sync_mcp_config(tmp_path, settings, me, name, "restore")
+    assert json.loads(path.read_text(encoding="utf-8")) == before | {"theme": "custom"}
+    assert not backup.exists()
 
 
 def test_mcp_http_auth_and_project_scope(settings, monkeypatch):

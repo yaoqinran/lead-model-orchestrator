@@ -10,9 +10,10 @@ export type WireMessage = {
 }
 export type Tool = { type: 'function'; function: { name: string; description: string; parameters: object } }
 export type Credentials = (endpoint: Endpoint) => Promise<string>
+export type ModelPacketObserver = (packet: unknown) => void
 
 export class GatewayError extends Error {
-  constructor(readonly code: string, readonly status?: number, readonly retryAfter?: number) {
+  constructor(readonly code: string, readonly status?: number, readonly retryAfter?: number, readonly detail?: string) {
     super(status ? `${code} (HTTP ${status})` : code)
   }
   get retryable() { return ['RATE_LIMIT', 'UPSTREAM', 'TRANSPORT', 'TIMEOUT', 'OUTPUT_TRUNCATED', 'OUTPUT_FORMAT'].includes(this.code) }
@@ -39,17 +40,19 @@ export function progressBudget(parent?: AbortSignal, idleMs = 120_000, totalMs =
 export class Gateway {
   constructor(private readonly credential: Credentials, private readonly fetcher: typeof fetch = fetch) {}
 
-  async request(endpoint: Endpoint, route: string, signal: AbortSignal, payload?: object, draftKey?: string) {
+  async request(endpoint: Endpoint, route: string, signal: AbortSignal, payload?: object, draftKey?: string, onDispatch?: () => void) {
     if (endpoint.protocol !== PROTOCOL) throw new GatewayError('UNSUPPORTED_PROTOCOL')
     const key = draftKey || await this.credential(endpoint)
     if (!key) throw new GatewayError('MISSING_CREDENTIAL')
     signal.throwIfAborted()
+    const body = payload ? JSON.stringify(payload) : undefined
     let reply: Response
     try {
+      onDispatch?.()
       reply = await this.fetcher(endpoint.baseURL + route, {
         method: payload ? 'POST' : 'GET', redirect: 'error', signal,
         headers: { Authorization: `Bearer ${key}`, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
-        ...(payload ? { body: JSON.stringify(payload) } : {}),
+        body,
       })
     } catch (error) {
       signal.throwIfAborted()
@@ -76,6 +79,8 @@ export class Gateway {
     tools?: Tool[]; maxTokens?: number; key?: string; toolChoice?: object; thinking?: boolean
     onUsage?: (usage: unknown, responseModel?: string) => void
     onProgress?: () => void
+    onPacket?: ModelPacketObserver
+    onDispatch?: () => void
   } = {}): Promise<{ message: WireMessage; usage?: any; finishReason?: string; responseModel?: string }> {
     const reply = await this.request(endpoint, '/chat/completions', signal, {
       model, messages, max_tokens: options.maxTokens ?? 1024,
@@ -83,12 +88,13 @@ export class Gateway {
       ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),
       ...(options.thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: options.thinking } }),
       ...(options.onProgress ? { stream: true, stream_options: { include_usage: true } } : {}),
-    }, options.key)
+    }, options.key, options.onDispatch)
     if (options.onProgress && reply.headers.get('content-type')?.includes('text/event-stream')) {
       let content = '', reasoning = '', finishReason: string | undefined, usage: unknown, responseModel: string | undefined
       const calls = new Map<number, WireCall>()
       try {
         for await (const packet of this.packets(reply)) {
+          options.onPacket?.(packet)
           responseModel = modelIdFrom(packet.model) ?? responseModel
           usage = packet.usage ?? usage
           const choice = packet.choices?.[0]
@@ -120,6 +126,7 @@ export class Gateway {
       usage, finishReason, responseModel }
     }
     const body = await reply.json()
+    options.onPacket?.({ model: body?.model, usage: body?.usage })
     const responseModel = modelIdFrom(body?.model)
     options.onUsage?.(body?.usage, responseModel)
     const choice = body?.choices?.[0]
@@ -130,9 +137,9 @@ export class Gateway {
     return { message, usage: body.usage, finishReason: choice.finish_reason, responseModel }
   }
 
-  async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string) {
+  async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string, onDispatch?: () => void) {
     const reply = await this.request(endpoint, '/chat/completions', signal,
-      { ...payload, stream: true, stream_options: { include_usage: true } }, key)
+      { ...payload, stream: true, stream_options: { include_usage: true } }, key, onDispatch)
     yield* this.packets(reply)
   }
 
@@ -144,7 +151,10 @@ export class Gateway {
     let finished = false
     try {
       while (true) {
-        const { done, value } = await reader.read()
+        const { done, value } = await reader.read().catch(() => {
+          if (finished) return { done: true, value: undefined }
+          throw new GatewayError('TRANSPORT', undefined, undefined, 'STREAM_READ_FAILED')
+        })
         buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true })
         if (buffer.length > 1_048_576) throw new GatewayError('BAD_OUTPUT')
         let newline
@@ -163,7 +173,7 @@ export class Gateway {
         }
         if (done) break
       }
-      if (!finished) throw new GatewayError('TRANSPORT')
+      if (!finished) throw new GatewayError('TRANSPORT', undefined, undefined, 'STREAM_ENDED_WITHOUT_TERMINAL')
     } finally {
       await reader.cancel().catch(() => {})
       reader.releaseLock()
@@ -202,14 +212,17 @@ export function usageFrom(body: any) {
   const prompt = count(body?.prompt_tokens)
   const output = count(body?.completion_tokens)
   if (prompt === undefined || output === undefined) return undefined
-  const hit = count(body.prompt_cache_hit_tokens) ?? count(body.prompt_tokens_details?.cached_tokens) ?? 0
-  const write = count(body.prompt_tokens_details?.cache_write_tokens) ?? 0
-  const input = count(body.prompt_cache_miss_tokens) ?? Math.max(0, prompt - hit - write)
-  const total = input + hit + write + output
+  const hit = count(body.prompt_cache_hit_tokens) ?? count(body.prompt_tokens_details?.cached_tokens)
+    ?? count(body.cached_tokens) ?? count(body.cache_read_input_tokens)
+  const write = count(body.prompt_tokens_details?.cache_write_tokens) ?? count(body.prompt_cache_write_tokens)
+    ?? count(body.cache_creation_input_tokens)
+  const input = (hit !== undefined ? count(body.prompt_cache_miss_tokens) : undefined)
+    ?? Math.max(0, prompt - (hit ?? 0) - (write ?? 0))
+  const total = input + (hit ?? 0) + (write ?? 0) + output
   return {
     inputTokens: input, outputTokens: output,
-    ...(hit ? { cacheReadTokens: hit } : {}),
-    ...(write ? { cacheWriteTokens: write } : {}),
+    ...(hit === undefined ? {} : { cacheReadTokens: hit }),
+    ...(write === undefined ? {} : { cacheWriteTokens: write }),
     // Chat Completions includes reasoning in completion_tokens. The meter prices output as a whole.
     ...(Number.isSafeInteger(total) ? { totalTokens: total } : {}),
   }

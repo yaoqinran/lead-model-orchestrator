@@ -37,7 +37,7 @@ async function exists(path: string) {
   }
 }
 
-async function safePath(root: string, name: string) {
+export async function safePath(root: string, name: string) {
   const path = projectPath(name)
   let at = root
   for (const item of path.split('/')) {

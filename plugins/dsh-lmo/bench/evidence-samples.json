@@ -1,0 +1,31 @@
+[
+  {
+    "id": "code-dev-preview-guard",
+    "category": "code",
+    "prompt": "这轮用次模型。先派一个 evidence 任务，确认「仅预览」限制现在覆盖哪些写入口、lmo_rollback_patch 的入口和它的测试在哪，再给出把这些入口统一到一处检查的改动方案和验证命令。不要修改文件。",
+    "paths": [
+      "plugins/dsh-lmo/src/index.ts",
+      "plugins/dsh-lmo/src/turn-guard.ts",
+      "plugins/dsh-lmo/test/turn-guard.test.ts"
+    ],
+    "acceptance": {
+      "anchors": "改动范围、写入口和测试位置都能落到 path:line，且行号与符号对得上",
+      "deliverable": "可直接执行的改动方案与验证命令（npm test）",
+      "measure": "从派发到得出合格方案的墙钟时间、evidence 任务耗时、主模型输入 token、返工次数"
+    }
+  },
+  {
+    "id": "code-doc-tool-contracts",
+    "category": "doc",
+    "prompt": "这轮用次模型。先派一个 evidence 任务，梳理 lmo_dispatch、lmo_collect、lmo_apply_patch、lmo_rollback_patch 四个工具的输入、返回和失败分支，再整理成可以直接进文档的一节。",
+    "paths": [
+      "plugins/dsh-lmo/src/index.ts",
+      "plugins/dsh-lmo/src/tasks.ts"
+    ],
+    "acceptance": {
+      "anchors": "每个工具的入口、参数校验和失败分支都能回溯到源码行号",
+      "deliverable": "一节带引用的文档，区分源码已确认行为与推断",
+      "measure": "合格文档的交付耗时、evidence 任务耗时、主模型读取的源码字节数"
+    }
+  }
+]

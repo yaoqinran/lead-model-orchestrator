@@ -11,6 +11,8 @@ __pycache__/
 /config/*.local.yaml
 /.codex/config.toml
 /.codex/config.toml.lmo*
+/.mcp.json.lmo-backup.json
+/.gemini/settings.json.lmo-backup.json
 /.agents/skills/master-orchestrator/
 *.sqlite*
 *.docx

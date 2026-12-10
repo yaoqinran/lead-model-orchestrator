@@ -2,12 +2,13 @@ import { createHash } from 'node:crypto'
 
 export type Outcome = 'ok' | 'RATE_LIMIT' | 'TIMEOUT'
 export type Observation = {
-  gateway: string; route: string; kind: 'analysis' | 'code' | 'lead'; outcome: Outcome
+  gateway: string; route: string; kind: 'analysis' | 'code' | 'lead' | 'direct'; outcome: Outcome
   at: number; elapsedMs: number; retryAfter?: number
 }
 
 const healthWindowMs = 30 * 60_000
 const learningWindowMs = 7 * 24 * 60 * 60_000
+const directWindowMs = 60_000
 const recoverySuccesses = 4
 
 export const identity = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
@@ -22,7 +23,7 @@ export class Scheduling {
     if (outcome === 'ok' && kind !== 'lead' && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
       const key = `${route}:${kind}`
       const old = this.speeds.get(key)
-      const retained = old && at - old.at < learningWindowMs ? old : undefined
+      const retained = old && at - old.at < (kind === 'direct' ? directWindowMs : learningWindowMs) ? old : undefined
       this.speeds.set(key, { count: (retained?.count ?? 0) + 1,
         elapsedMs: retained ? 0.75 * retained.elapsedMs + 0.25 * elapsedMs : elapsedMs, at })
     }
@@ -46,8 +47,8 @@ export class Scheduling {
     return { cap: Math.min(configured, 1 + Math.floor(state.successes / recoverySuccesses)), until: state.until }
   }
 
-  speed(route: string, kind: 'analysis' | 'code', now: number) {
+  speed(route: string, kind: 'analysis' | 'code' | 'direct', now: number) {
     const state = this.speeds.get(`${route}:${kind}`)
-    return state && state.count >= 3 && now - state.at < learningWindowMs ? state.elapsedMs : undefined
+    return state && state.count >= 3 && now - state.at < (kind === 'direct' ? directWindowMs : learningWindowMs) ? state.elapsedMs : undefined
   }
 }

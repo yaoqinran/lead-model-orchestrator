@@ -1,17 +1,24 @@
-import { CODE_TIMEOUT_MINUTES, PRIMARY_MAX_TOKENS, PROTOCOL } from './config.ts'
+import { CODE_TIMEOUT_MINUTES, MODEL_LABEL, PRIMARY_MAX_TOKENS, PROTOCOL } from './config.ts'
+import type { ModelCallCount } from './model-activity.ts'
+import type { ReportAudit } from './report-quality.ts'
 
 const API = '/plugins/lmo/api'
-const box = { border: '1px solid var(--dsw-alias-border, #64748b66)', borderRadius: 10, padding: 12, margin: '8px 0' }
-const flow = { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', margin: '6px 0' }
-const field = { background: 'var(--dsw-alias-surface, transparent)', color: 'inherit', border: '1px solid #64748b88',
-  borderRadius: 6, padding: '5px 8px', minWidth: 0 }
-const button = { ...field, cursor: 'pointer' }
-const accent = { ...button, background: 'var(--dsw-alias-primary, #315da9)', borderColor: 'transparent', color: '#fff',
-  padding: '8px 14px', fontWeight: 600 }
-const subtle = { opacity: 0.72, margin: '3px 0', fontSize: 12 }
-const header = { display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }
-const section = { ...box, borderRadius: 12, padding: 14 }
-const modelLine = { ...flow, padding: '8px 0', borderBottom: '1px solid var(--dsw-alias-border, #64748b44)' }
+const stroke = '0.5px solid var(--dsw-alias-border-l3, currentColor)'
+const foreground = 'var(--dsw-alias-label-primary, inherit)'
+const box = { border: stroke, borderRadius: 'var(--dsw-radius-lg, 12px)', padding: 12, margin: '8px 0' }
+const flow = { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }
+const field = { boxSizing: 'border-box', maxWidth: '100%', minWidth: 0, minHeight: 32,
+  background: 'var(--dsw-alias-bg-layer-1, transparent)', color: foreground, border: stroke,
+  borderRadius: 'var(--dsw-radius-md, 8px)', padding: '4px 10px', font: 'inherit' }
+const button = { ...field, background: 'transparent', minHeight: 36, padding: '0 12px', cursor: 'pointer' }
+const accent = { ...button, background: 'var(--dsw-alias-button-primary-fill, #315da9)', borderColor: 'transparent',
+  color: 'var(--dsw-alias-label-primary-foreground, #fff)', padding: '0 14px' }
+const subtle = { color: 'var(--dsw-alias-label-secondary, inherit)', margin: '3px 0', fontSize: 12, lineHeight: '18px' }
+const header = { ...flow, justifyContent: 'space-between' }
+const section = { display: 'grid', gap: 10, minWidth: 0, margin: 0, padding: '12px 14px', border: 0,
+  borderRadius: 'var(--dsw-radius-lg, 12px)', background: 'var(--dsw-alias-bg-module-platform, transparent)' }
+const groupTitle = { fontSize: 14, fontWeight: 500 }
+const modelLine = { ...flow, padding: '7px 0', borderBottom: stroke }
 
 declare const window: Window & { __ModuleLoader__: { load(definition: object): void } }
 
@@ -29,8 +36,10 @@ window.__ModuleLoader__.load({
     const phase: Record<string, string> = { review: t('等待主模型审查', 'Awaiting lead review'),
       applied: t('补丁已应用', 'Patch applied'), reverted: t('补丁已回退', 'Patch reverted'), takeover: t('主模型已接管', 'Lead takeover') }
 
-    async function api(action: string, params: { call?: string; data?: unknown; signal?: AbortSignal } = {}) {
-      const query = new URLSearchParams({ action, ...(params.call ? { call: params.call } : {}) })
+    async function api(action: string, params: { call?: string; session?: string; turn?: number; data?: unknown; signal?: AbortSignal } = {}) {
+      const query = new URLSearchParams({ action, ...(params.call ? { call: params.call } : {}),
+        ...(params.session ? { session: params.session } : {}),
+        ...(params.turn === undefined ? {} : { turn: String(params.turn) }) })
       const response = await fetch(`${API}?${query}`, {
         credentials: 'same-origin', cache: 'no-store', signal: params.signal,
         ...(params.data === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -41,6 +50,46 @@ window.__ModuleLoader__.load({
       return result
     }
 
+    type LiveModel = { model: string; rate?: number; estimated: boolean }
+    type ProgressFeed = { latest: LiveModel[]; listeners: Set<(models: LiveModel[]) => void>; abort: AbortController;
+      timer?: ReturnType<typeof setTimeout> }
+    const progressFeeds = new Map<string, ProgressFeed>()
+
+    function watchModels(session: string, update: (models: LiveModel[]) => void) {
+      const feed: ProgressFeed = progressFeeds.get(session) ?? { latest: [], listeners: new Set(), abort: new AbortController() }
+      progressFeeds.set(session, feed)
+      feed.listeners.add(update)
+      update(feed.latest)
+      const refresh = async () => {
+        try {
+          const result = await api('progress', { session, signal: feed.abort.signal })
+          if (!feed.abort.signal.aborted) {
+            feed.latest = result.models ?? []
+            for (const listener of feed.listeners) listener(feed.latest)
+          }
+        } catch {}
+        if (!feed.abort.signal.aborted) feed.timer = setTimeout(refresh, 1000)
+      }
+      if (feed.listeners.size === 1) void refresh()
+      return () => {
+        feed.listeners.delete(update)
+        if (feed.listeners.size) return
+        feed.abort.abort()
+        clearTimeout(feed.timer)
+        progressFeeds.delete(session)
+      }
+    }
+
+    function useRunningModels({ sessionId, useSessionStatus }: any): LiveModel[] {
+      const running = useSessionStatus((states: Map<string, { running?: boolean }>) => states.get(sessionId)?.running === true)
+      const [current, setCurrent] = useState<{ session: string; models: LiveModel[] } | null>(null)
+      useEffect(() => {
+        setCurrent(null)
+        if (running && sessionId) return watchModels(sessionId, models => setCurrent({ session: sessionId, models }))
+      }, [sessionId, running])
+      return running && current && current.session === sessionId ? current.models : []
+    }
+
     const endpoint = (id: string) => ({ id, name: id, baseURL: '', protocol: PROTOCOL, key: '', found: [] })
     const modelRow = (endpoint: string, master = false) => ({ endpoint, id: '', contextWindow: 64_000, master })
 
@@ -49,6 +98,7 @@ window.__ModuleLoader__.load({
       const [models, setModels] = useState([modelRow('internal', true), modelRow('internal')])
       const [parallel, setParallel] = useState(2)
       const [adaptive, setAdaptive] = useState(true)
+      const [autoRoute, setAutoRoute] = useState(true)
       const [codeTimeoutMinutes, setCodeTimeoutMinutes] = useState(CODE_TIMEOUT_MINUTES)
       const [primaryMaxTokens, setPrimaryMaxTokens] = useState(PRIMARY_MAX_TOKENS)
       const [knownKeys, setKnownKeys] = useState({})
@@ -69,6 +119,7 @@ window.__ModuleLoader__.load({
             setModels([{ ...view.pool.primary, master: true }, ...view.pool.workers.map((row: any) => ({ ...row, master: false }))])
             setParallel(view.pool.parallel)
             setAdaptive(view.pool.adaptive !== false)
+            setAutoRoute(view.pool.autoRoute !== false)
             setCodeTimeoutMinutes(view.pool.codeTimeoutMinutes ?? CODE_TIMEOUT_MINUTES)
             setPrimaryMaxTokens(view.pool.primaryMaxTokens ?? PRIMARY_MAX_TOKENS)
             setKnownKeys(Object.fromEntries(view.pool.endpoints.map((row: any) => [
@@ -84,10 +135,16 @@ window.__ModuleLoader__.load({
         list.map(row => row.id === id ? { ...row, ...patch } : row))
       const editModel = (index: number, patch: object) => setModels((list: any[]) =>
         list.map((row, number) => number === index ? { ...row, ...patch } : row))
-      const input = (caption: string, attrs: object) => h('label', { style: { display: 'grid', gap: 3 } },
-        h('span', null, caption), h('input', { style: field, ...attrs }))
+      const input = (caption: string, attrs: object) => h('label', { style: { display: 'grid', gap: 4, minWidth: 0 } },
+        h('span', { style: subtle }, caption), h('input', { style: field, ...attrs }))
       const action = (caption: string, callback: () => void, disabled = false) =>
         h('button', { type: 'button', style: button, onClick: callback, disabled: disabled || !!busy || loading }, caption)
+      const toggle = (title: string, hint: string, checked: boolean, update: (value: boolean) => void) =>
+        h('label', { style: { ...header, flexWrap: 'nowrap', cursor: 'pointer' } },
+          h('span', null, h('span', { style: groupTitle }, title), h('span', { style: { ...subtle, display: 'block' } }, hint)),
+          h('input', { type: 'checkbox', role: 'switch', 'aria-label': title, checked,
+            onChange: (e: any) => update(e.target.checked) }))
+
       function addExisting() {
         const source = imports.find((row: any) => row.id === selectedImport)
         if (!source) return
@@ -130,19 +187,21 @@ window.__ModuleLoader__.load({
           const workers = models.filter((row: any) => !row.master).map(({ master, ...row }: any) => row)
           const keys = Object.fromEntries(endpoints.filter((row: any) => row.key).map((row: any) => [row.id, row.key]))
           const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel,
-            adaptive, codeTimeoutMinutes, primaryMaxTokens }
+            adaptive, autoRoute, codeTimeoutMinutes, primaryMaxTokens }
           const result = await api('save', { data: { pool, keys } })
           setKnownKeys(Object.fromEntries(result.pool.endpoints.map((row: any) => [row.id, row.baseURL])))
           setEndpoints((rows: any[]) => rows.map(row => ({ ...row, key: '' })))
-          setMessage(t('已保存。在聊天框的模型选择器里选择 LMO。', 'Saved. Select LMO in the conversation model picker.'))
+          setMessage(t(`已保存。在聊天框的模型选择器里选择 ${MODEL_LABEL}。`,
+            `Saved. Select ${MODEL_LABEL} in the conversation model picker.`))
         } catch (err: any) { setError(err.message) } finally { setBusy('') }
       }
-      return h('details', { style: { ...section, padding: 16 }, 'aria-label': t('LMO 模型协作', 'LMO model collaboration') },
-        h('summary', { style: { cursor: 'pointer', fontSize: 15, fontWeight: 650 } }, t('LMO · 模型协作', 'LMO · Model collaboration')),
-        h('div', { style: { marginTop: 10 } },
-          h('div', { style: { ...section, background: 'var(--dsw-alias-surface, #64748b12)' } },
-            h('strong', null, t('导入已有提供商', 'Import a provider')),
-            h('p', { style: subtle }, t('复用 Harness 里已有的 API、模型和凭据。', 'Reuse an API, model catalog and credential from Harness.')),
+      return h('details', { style: { ...box, margin: 0, borderRadius: 'var(--dsw-radius-xl, 16px)',
+        padding: '12px 14px', background: 'var(--dsw-alias-settings-card-fill, transparent)', color: foreground,
+        font: 'inherit', fontSize: 14, lineHeight: '22px' }, 'aria-label': t('LMO 模型协作', 'LMO model collaboration') },
+        h('summary', { style: { ...groupTitle, cursor: 'pointer' } }, t('LMO · 模型协作', 'LMO · Model collaboration')),
+        h('div', { style: { display: 'grid', gap: 10, marginTop: 12 } },
+          h('div', { style: section },
+            h('div', { style: groupTitle }, t('导入已有提供商', 'Import a provider')),
             h('div', { style: flow },
               h('select', { 'aria-label': t('现有提供商', 'Existing provider'), style: { ...field, flex: '1 1 240px' },
                 value: selectedImport, disabled: loading || !imports.length,
@@ -152,7 +211,7 @@ window.__ModuleLoader__.load({
                   `${source.name}${source.name === source.id ? '' : ` (${source.id})`} · ${source.models.length} ${t('个模型', 'models')}`))),
               action(t('导入模型', 'Import models'), addExisting, !selectedImport))),
           ...endpoints.map((row: any) => h('fieldset', { key: row.id, style: section },
-            h('legend', null, row.name || row.id),
+            h('legend', { style: { ...groupTitle, padding: '0 4px' } }, row.name || row.id),
             row.provider ? h('div', { style: header },
               h('span', { style: subtle }, imports.find((source: any) => source.id === row.provider && source.baseURL === row.baseURL)?.configured
                 ? t('使用 Harness 凭据', 'Using Harness credential')
@@ -179,7 +238,7 @@ window.__ModuleLoader__.load({
           action(t('手动添加 API', 'Add API manually'), () => setEndpoints((list: any[]) => [...list, endpoint('api-' + crypto.randomUUID().slice(0, 8))]),
             endpoints.length >= 8),
           h('div', { style: section },
-            h('strong', null, t('主次模型', 'Model roles')),
+            h('div', { style: groupTitle }, t('主次模型', 'Model roles')),
             h('p', { style: subtle }, t('选一个主模型。其余保留的模型作为次模型。', 'Select one lead. The other retained models are workers.')),
             ...models.map((row: any, index: number) => h('div', { key: index, style: modelLine },
               h('label', null, h('input', { type: 'radio', name: 'lmo-primary', checked: row.master,
@@ -215,6 +274,12 @@ window.__ModuleLoader__.load({
                 models.length <= 2 || row.master))),
             action(t('添加模型', 'Add model'), () => setModels((list: any[]) => [...list, modelRow(endpoints[0].id, !list.length)]),
               models.length >= 17 || !endpoints.length)),
+          h('div', { style: section },
+            toggle(t('常规任务自动分流', 'Automatic routing'),
+              t('适合的短任务交给次模型，结构清晰的报告先提炼再由主模型核对。',
+                'Use the worker for routine tasks and extract report evidence before lead review.'), autoRoute, setAutoRoute),
+            toggle(t('自适应调度', 'Adaptive scheduling'),
+              t('按负载与限流情况调整次模型并发。', 'Adjust worker concurrency based on load and rate limits.'), adaptive, setAdaptive)),
           h('div', { style: header },
             input(t('次模型并发上限', 'Worker concurrency limit'), { type: 'number', min: 1, max: 4, value: parallel,
               onChange: (e: any) => setParallel(Number(e.target.value)) }),
@@ -224,8 +289,6 @@ window.__ModuleLoader__.load({
             input(t('主模型单次输出上限（Token）', 'Primary output limit (tokens)'),
               { type: 'number', min: 1024, max: 32768, step: 1, value: primaryMaxTokens,
                 onChange: (e: any) => setPrimaryMaxTokens(Number(e.target.value)) }),
-            h('label', null, h('input', { type: 'checkbox', checked: adaptive,
-              onChange: (e: any) => setAdaptive(e.target.checked) }), ' ', t('自适应调度', 'Adaptive scheduling')),
             h('button', { type: 'button', style: accent, onClick: () => void save(),
               disabled: !!busy || loading || models.length < 2 || models.some((row: any) => !row.id)
                 || !Number.isInteger(codeTimeoutMinutes) || codeTimeoutMinutes < 3 || codeTimeoutMinutes > 60
@@ -237,6 +300,136 @@ window.__ModuleLoader__.load({
             LMO_IMPORT_MODEL_UNAVAILABLE: t('来源已移除此模型。请重新导入或选择其他模型。', 'The source removed this model. Import again or select another model.'),
             MISSING_CREDENTIAL: t('请先在提供商设置中配置 API 密钥。', 'Set the API key in the provider settings first.'),
           } as Record<string, string>)[error] ?? error)))
+    }
+
+    function ReportAuditDetails({ audit }: { audit: ReportAudit }) {
+      if (!audit.evidence.length && !audit.claims.length) return null
+      const matches = audit.evidence.filter(row => row.status !== 'missing').length
+      const status = {
+        matched: t('已匹配', 'Matched'),
+        inconsistent: t('判据与原文不符', 'Criterion conflicts with the source'),
+        corrected: t('本地已修正判据', 'Criterion corrected locally'),
+        repaired: t('补写已匹配', 'Matched after repair'),
+        missing: t('未找到对应判据', 'Criteria not found'),
+      }
+      return h('details', { style: { ...subtle, overflowWrap: 'anywhere' } },
+        h('summary', { style: { cursor: 'pointer' } },
+          t('本地验收检查', 'Local acceptance check'),
+          audit.evidence.length ? ` · ${matches}/${audit.evidence.length}` : '',
+          audit.claims.length ? ` · ${t('待核实表述', 'Claims to verify')} ${audit.claims.length}` : ''),
+        audit.evidence.length ? h('ul', null, audit.evidence.map(row => h('li', { key: row.key },
+          `${row.key} · ${t('模块', 'Module')} ${row.module} · ${row.source} · ${status[row.status]}`,
+          row.reason ? h('div', null, row.reason) : null,
+          row.excerpt ? h('div', null, row.excerpt) : null))) : null,
+        audit.claims.length ? h('div', null,
+          t('以下表述措辞较强，请对照原文核实。', 'Verify these strongly worded claims against the source.'),
+          h('ul', null, audit.claims.map(claim => h('li', { key: claim }, claim)))) : null)
+    }
+
+    function TurnModel({ sessionId, turn }: any) {
+      const [trace, setTrace] = useState<any>(null)
+      const number = turn?.turn
+      useEffect(() => {
+        setTrace(null)
+        if (!sessionId || !Number.isSafeInteger(number)) return
+        const abort = new AbortController()
+        let retry: ReturnType<typeof setTimeout> | undefined
+        const load = async (remaining: number) => {
+          try {
+            const result = await api('turn', { session: sessionId, turn: number, signal: abort.signal })
+            if (abort.signal.aborted) return
+            if (result.trace) setTrace(result.trace)
+            else if (remaining > 0) retry = setTimeout(() => void load(remaining - 1), 750)
+          } catch {}
+        }
+        void load(4)
+        return () => { abort.abort(); clearTimeout(retry) }
+      }, [sessionId, number])
+      if (!trace || trace.turn !== number) return null
+      const attempt = trace.attempts?.findLast((row: any) => !['report-prep', 'report-hedge'].includes(row.phase))
+      const hit = attempt?.usage?.cacheReadTokens
+      const prompt = (attempt?.usage?.inputTokens ?? 0) + (hit ?? 0) + (attempt?.usage?.cacheWriteTokens ?? 0)
+      const cache = hit === undefined ? t('缓存命中未上报', 'Cache hit unreported')
+        : t('缓存命中', 'Cache hit') + ' ' + hit.toLocaleString() + '/' + prompt.toLocaleString()
+      const reportStatus = ({
+        LMO_REPORT_BODY_TIMEOUT: t('报告正文等待超时', 'Timed out waiting for report text'),
+        LMO_REPORT_WORKER_COMPLETED: t('备用模型完成，主模型未复核', 'Completed by backup model without lead review'),
+        LMO_REPORT_WORKER_PARTIAL: t('备用模型交付部分结果', 'Partial report from backup model'),
+        LMO_REPORT_EVIDENCE_ONLY: t('报告未完成，已保留原始材料', 'Report incomplete, source material retained'),
+      } as Record<string, string>)[trace.fallback]
+      const remaining = trace.reportQuality?.remaining
+      const qualityStatus = remaining > 0 ? ` · ${t('待完成验收项', 'Pending acceptance items')} ${remaining}` : ''
+      const calls: ModelCallCount[] = trace.modelCalls ?? []
+      if (calls.length) {
+        const totalCalls = calls.reduce((sum, row) => sum + row.count, 0)
+        const totalMs = calls.reduce((sum, row) => sum + (row.requestMs ?? NaN), 0)
+        const percent = new Intl.NumberFormat(navigator.language, { style: 'percent', maximumFractionDigits: 1 })
+        const speed = new Intl.NumberFormat(navigator.language, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+        const share = calls.map(({ model, count, requestMs, averageRate, estimated }) => {
+          const time = requestMs !== undefined && totalMs > 0 ? percent.format(requestMs / totalMs) : '—'
+          const duration = requestMs === undefined ? '' : `, ${speed.format(requestMs / 1000)} s`
+          const rate = averageRate === undefined ? '—' : (estimated ? '≈' : '') + speed.format(averageRate) + ' tok/s'
+          return `${model} ${time} (${count}/${totalCalls}${duration}, ${t('平均', 'avg')} ${rate})`
+        })
+        return h('div', null, h('span', { style: subtle, 'aria-label': t('本轮模型耗时占比、次数和平均速率', 'Model time share, calls and average speed this turn'),
+          title: t('按请求发出至结束的累计时间计算，并行请求分别计时。a/b 为该模型请求次数/总请求次数。≈ 表示速率估算，— 表示缺少数据。',
+            'Time share uses dispatch-to-end time and counts concurrent requests separately. a/b is model calls / total calls. ≈ means estimated and — means unavailable.') },
+          t('模型耗时占比', 'Model time share'), ' · ', share.join(' · '), ' · ', cache,
+          reportStatus ? ' · ' + reportStatus : '', qualityStatus),
+          trace.reportQuality?.audit ? h(ReportAuditDetails, { audit: trace.reportQuality.audit }) : null)
+      }
+      if (!attempt) return null
+      const why: Record<string, string> = {
+        NO_DIRECT_SLOT: t('次模型无可用路线', 'No eligible worker route'),
+        RATE_LIMIT: t('次模型限流后切换', 'Switched after worker rate limit'),
+        TIMEOUT: t('次模型超时后切换', 'Switched after worker timeout'),
+        UPSTREAM: t('次模型服务异常后切换', 'Switched after worker service error'),
+        TRANSPORT: t('次模型连接中断后切换', 'Switched after worker connection failure'),
+        UNEXPECTED_TOOL: t('次模型返回工具请求后切换', 'Switched after unexpected worker tool request'),
+      }
+      const model = attempt.responseModel ?? attempt.requestedModel
+      const workerModels = [...new Set<string>((trace.workers ?? [])
+        .filter((worker: any) => worker.status === 'succeeded' && worker.model).map((worker: any) => worker.model))]
+      const auxiliary = (trace.attempts ?? []).filter((row: any) => ['report-prep', 'report-hedge', 'direct'].includes(row.phase))
+      const tried = [...new Set<string>([...auxiliary.filter((row: any) => row !== attempt)
+        .map((row: any) => row.responseModel ?? row.requestedModel), ...(trace.workers ?? [])
+        .filter((row: any) => row.attempt > 0 && row.model && row.status !== 'succeeded').map((row: any) => row.model)])]
+        .filter(id => id !== trace.reportOutcome?.model && !workerModels.includes(id))
+      return h('span', { style: subtle, 'aria-label': t('LMO 本轮模型', 'LMO turn model') },
+        attempt.phase === 'direct' ? t('次模型直答', 'Worker direct') : t('主模型', 'Lead model'), ' · ',
+        attempt.responseModel ? model : t('请求模型', 'Requested model') + ' ' + model,
+        trace.reportOutcome?.model ? ' · ' + t('次模型提炼', 'Worker evidence') + ' ' + trace.reportOutcome.model : '',
+        workerModels.length ? ' · ' + t('次模型参与', 'Worker participation') + ' ' + workerModels.join('、') : '',
+        tried.length ? ' · ' + t('次模型尝试未采用', 'Worker attempted, result not used') + ' ' + tried.join('、') : '',
+        attempt.phase !== 'direct' && !trace.reportOutcome?.model && !workerModels.length && !tried.length
+          ? ' · ' + t('本轮未调用次模型', 'No worker called') : '',
+        attempt.phase !== 'direct' && why[trace.fallback] ? ' · ' + why[trace.fallback] : '',
+        attempt.error ? ' · ' + (attempt.error === 'CANCELLED' ? t('已取消', 'Cancelled') : t('已中断', 'Interrupted')) : '',
+        ' · ', cache, reportStatus ? ' · ' + reportStatus : '', qualityStatus)
+    }
+
+    function RunningModels(props: any) {
+      const models = [...new Set(useRunningModels(props).map(row => row.model))]
+      if (!models.length) return null
+      const names = models.join(' · ')
+      return h('span', { style: subtle, title: names, 'aria-label': t('正在调用的模型', 'Models in use') }, names)
+    }
+
+    function LiveSpeed(props: any) {
+      const models = useRunningModels(props)
+      if (!models.length) return null
+      const measurements = models.filter(row => typeof row.rate === 'number' && row.rate > 0)
+      const rate = measurements.reduce((total, row) => total + (row.rate ?? 0), 0)
+      const estimated = measurements.length < models.length || measurements.some(row => row.estimated)
+      const reading = rate > 0 ? (estimated ? '≈' : '') + rate.toFixed(1) : '—'
+      return h('span', { 'data-lmo-live-tps': true, style: { ...subtle, margin: 0, padding: '1px 8px',
+        color: 'var(--dsw-alias-label-tertiary, inherit)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
+        fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px) - 1px)',
+        lineHeight: 'calc(20px + var(--dsh-content-font-delta-secondary, 0px))' },
+      title: t('活跃请求的即时输出速率，≈ 表示估算或仅收到部分模型的数据。',
+        'Live output rate across active requests. ≈ indicates an estimate or partial measurements.') },
+      h('style', null, '[data-composer-dock]:has([data-lmo-live-tps]) [data-composer-stat="activity"]{display:none}'),
+      t('实时 ', 'Live '), reading, ' tok/s')
     }
 
     function Activity({ callId, phase: toolPhase }: any) {
@@ -291,6 +484,15 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
           name: 'settings.models.footer', id: 'lmo-settings', order: 30,
         }, Settings))
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail', id: 'lmo-turn-model',
+        }, TurnModel))
+        ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+          name: 'conversation.input.right', id: 'lmo-active-models',
+        }, RunningModels))
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock', id: 'lmo-live-speed', order: -1,
+        }, LiveSpeed))
         ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
           name: 'tool.call.toolview', key: 'lmo_dispatch',
         }, Activity))

@@ -1,14 +1,22 @@
+import { realpath } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join, isAbsolute, resolve, relative } from 'node:path'
 import { homedir } from 'node:os'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { MODEL, ROUTE, PROTOCOL, apiBase, asObject, bounded, endpointId, importableProvider, parsePool, type Endpoint, type Pool } from './config.ts'
-import { Gateway, GatewayError, probePrimary } from './gateway.ts'
+import { Gateway, GatewayError, modelIdFrom, probePrimary } from './gateway.ts'
 import { LeadRoute } from './model-route.ts'
 import { meterWorkerCalls } from './metering.ts'
-import { Tasks, type Job, type Turn } from './tasks.ts'
+import { ModelActivity } from './model-activity.ts'
+import { Tasks, type Job } from './tasks.ts'
 import { applyReviewed, projectPath, rollbackLatest, workspaceRoot } from './workspace.ts'
 import { fromHarness } from './host-sdk.ts'
+import { directInput, eligibleTurnText } from './direct-route.ts'
+import { reportInput } from './report-route.ts'
+import { TurnHistory, type TurnTrace } from './turn-history.ts'
+import { SessionIds } from './session-ids.ts'
+import { requireWritable } from './turn-guard.ts'
+import { inspectSource } from './source-inspection.ts'
 
 const [{ default: z }, { credentialRef }, { defineTool }] = await Promise.all([
   fromHarness('@deepseek-ai/schemastery'), fromHarness('@deepseek-ai/dsh-credentials'),
@@ -20,6 +28,7 @@ export const inject = ['llm', 'credentials', 'tools', 'systemPrompt']
 export const Config = z.object({
   pool: z.any().default(null).volatile(),
   stateDirectory: z.string(),
+  observeBaseline: z.boolean().default(false),
 })
 
 const NON_MUTATION = /(?:只用主模型|仅用主模型|不要委派|do not delegate|primary model only)/i
@@ -38,7 +47,12 @@ const CAPTAIN = 'You are LMO’s only lead model. Answer simple turns directly. 
   + 'A succeeded worker result is a draft. Verify claims against the source and independently check edge cases. '
   + 'If returning code, run appropriate checks using the host tools when available, and report what actually ran. '
   + 'Never report test success from the worker’s text. In PowerShell use a test file, python -m unittest, or a PowerShell here-string. '
-  + 'Code workers edit isolated copies. In dispatch list individual relative file paths, including each test file. '
+  + 'Code workers edit isolated copies in the session workspace. For code jobs omit root; root is supported only for evidence. In dispatch list individual relative file paths, including each test file. '
+  + 'For a small set of known short files, prefer direct reads of the needed lines. Use evidence when its compact result can replace substantial source reads, or when the user explicitly requests it. Dispatch kind evidence with concrete paths: '
+  + 'Evidence dispatch validates its root and files and returns read diagnostics; do not preflight known paths with separate listing or existence calls. When the user requires existence checks first, or provides a fixed snapshot with unknown file paths, call lmo_inspect_source once with the absolute root. It reads SOURCE-SNAPSHOT.json when paths are omitted and returns file existence without source bodies. Dispatch evidence immediately using its existing file paths; do not repeat those checks with shell, grep or read. For an ordinary directory with no manifest, supply known paths or use one bounded discovery call. '
+  + 'For a fixed source snapshot, prefer its file manifest (for example SOURCE-SNAPSHOT.json) to content searches or walking each directory level. One shell call can read that manifest, check root and listed files, and return relative paths plus existence as JSON without reading source bodies. Do not read implementation and test bodies before an explicitly requested evidence extraction when their paths are already known. Searches may ignore .lmo or other ignored directories: a no-match result there does not prove absence; use the manifest or an explicitly scoped search including ignored files. '
+  + 'For evidence in another directory, pass its absolute root and file paths relative to that root. A shell cd does not change the task root. It returns checked anchors, source excerpts and hashes. Fact meaning remains unverified; review excerpts and retrieve missing context before relying on conclusions. '
+  + 'After evidence succeeds, use its excerpts for the answer; read source only when context is missing or contradictory. In the final evidence execution record disclose that anchors were checked and semantic claims were not independently verified by the plugin. Distinguish your review of excerpts from executed tests; succeeded and matching hashes do not prove semantic correctness. '
   + 'When the user asks for changes, inspect and apply the exact revision within scope without asking again. Honor preview-only requests. '
   + 'Use lmo_apply_patch for these patches so the workspace has a recovery snapshot. Report its rollback ID. '
   + 'Run ordinary checks yourself. Use lmo_rollback_patch if the user asks to undo an LMO patch. '
@@ -142,13 +156,31 @@ export function apply(ctx: any, config: any) {
     if (!value) throw new GatewayError('MISSING_CREDENTIAL')
     return value
   })
-  const activeTurns = new Map<string, Turn & { force: boolean; off: boolean; preview: boolean; pressure: boolean }>()
+  const activeTurns = new Map<string, TurnTrace & { force: boolean; off: boolean; preview: boolean; pressure: boolean }>()
+  const turnStarts = new Map<string, { turn: number; at: number }>()
   const directory = config.stateDirectory || join(process.env.DSH_PROFILE_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles', 'desktop'), 'lmo')
-  const tasks = new Tasks(gateway, join(directory, 'activity.json'), meterWorkerCalls(ctx, gateway))
+  const activity = new ModelActivity()
+  const sessionIds = new SessionIds()
+  const tasks = new Tasks(gateway, join(directory, 'activity.json'), meterWorkerCalls(ctx, gateway, activity))
   const recovery = join(directory, 'recovery')
+  const history = new TurnHistory(join(directory, 'turns'))
   const ready = tasks.restore().catch(() => ctx.logger.warn('LMO activity history could not be restored'))
   ctx.effect(() => () => tasks.dispose())
-  const lead = new LeadRoute(activePool, gateway, (endpoint, retryAfter) => tasks.primaryRateLimit(endpoint, retryAfter))
+  const lead = new LeadRoute(activePool, gateway, tasks, (session, signal) => {
+    let trace = activeTurns.get(session)
+    const opening = turnStarts.get(session)
+    if (!trace || opening && trace.turn !== opening.turn) {
+      const events: readonly any[] | undefined = ctx.get('sessions')?.get(session)?.events
+      const boundary = events?.findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
+      const current = opening ?? (boundary?.type === 'turn/start' ? { turn: boundary.data.turn, at: boundary.time } : undefined)
+      if (!current) return undefined
+      trace = { session, turn: current.turn, startedAt: current.at, signal, include: new Set(), attempts: [],
+        off: true, force: false, preview: true, pressure: false }
+      activeTurns.set(session, trace)
+    }
+    activity.startTurn(session, trace.turn)
+    return trace
+  }, options => sessionIds.of(options), activity)
   const registration = ctx.llm.registerAdapter([ROUTE], lead)
   ctx.effect(() => registration)
   ctx.inject(['settings'], (settingsCtx: any) => {
@@ -157,36 +189,102 @@ export function apply(ctx: any, config: any) {
   ctx.on('agent/pre-step', async (step: any, next: () => any) => {
     const decision = await next()
     const session = String(step.agent.session.id)
-    if (step.modelSelection?.provider !== ROUTE || step.modelSelection?.model !== MODEL) {
-      if (activeTurns.delete(session)) tasks.cancel(session)
-      return decision
-    }
+    sessionIds.bind(step.signal, session)
+    const selection = step.modelSelection ?? step.agent.model?.current()
+    const usesLmo = selection?.provider === ROUTE && selection?.model === MODEL
     const previous = activeTurns.get(session)
     if (previous?.turn === step.turn) return decision
+    if (!usesLmo && !config.observeBaseline) {
+      if (activeTurns.delete(session)) tasks.cancel(session)
+      activity.discardTurn(session)
+      return decision
+    }
     const text = textOf(step.messages ?? [])
     await ready
     const pool = activePool()
     let include: Set<string>
     try { include = fileGrants(text) } catch { include = new Set() }
+    if (decision.kind !== 'enter') return decision
+    const off = NON_MUTATION.test(text)
+    const force = FORCE_DELEGATION.test(text)
+    const preview = PREVIEW_ONLY.test(text)
+    const opening = turnStarts.get(session)
+    const eligible = usesLmo && pool?.autoRoute && !off && !force && !preview
+      && !/(?:DeepSeek|Qwen|主模型|次模型|带入未提交文件)/i.test(text)
+      ? eligibleTurnText(step.messages ?? [], decision.messages) : undefined
+    const report = reportInput(eligible)
+    const input = report ? undefined : directInput(eligible)
+    if (usesLmo) activity.startTurn(session, step.turn)
     activeTurns.set(session, { session, turn: step.turn, signal: step.signal,
+      startedAt: opening?.turn === step.turn ? opening.at : Date.now(), input, report, attempts: [],
       cwd: step.agent.session.header.cwd, include,
-      off: NON_MUTATION.test(text), force: FORCE_DELEGATION.test(text), preview: PREVIEW_ONLY.test(text),
+      off, force, preview,
       pressure: pool ? tasks.workerPoolUnderPressure(pool) : false })
     return decision
+  }, { global: true })
+  ctx.on('llm/stream', async function* (options: any, next: () => AsyncIterable<any>) {
+    const session = sessionIds.of(options)
+    const native = options.purpose === undefined && options.provider !== ROUTE
+    const trace = native && session !== undefined && config.observeBaseline ? activeTurns.get(session) : undefined
+    const endpoints = config.pool.get()?.endpoints
+    const local = native && session !== undefined && Array.isArray(endpoints)
+      && endpoints.some(endpoint => endpoint?.provider === options.provider)
+    if (!trace && !local) { yield* next(); return }
+    const running = local ? activity.begin(session, 'standalone', options.model) : undefined
+    running?.dispatched()
+    const startedAt = Date.now()
+    let firstTextMs: number | undefined, responseModel: string | undefined, error: string | undefined
+    let firstReasoningMs: number | undefined
+    try {
+      for await (const chunk of next()) {
+        if (chunk.type === 'text-delta' && chunk.text?.trim()) firstTextMs ??= Date.now() - startedAt
+        if (chunk.type === 'reasoning-delta' && chunk.text?.trim()) firstReasoningMs ??= Date.now() - startedAt
+        if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+          running?.observe({ choices: [{ delta: { content: chunk.text } }] })
+        }
+        if (chunk.type === 'usage') {
+          const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = chunk.usage
+          running?.observe({ usage: { prompt_tokens: inputTokens + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0),
+            completion_tokens: outputTokens, prompt_cache_hit_tokens: cacheReadTokens, prompt_cache_write_tokens: cacheWriteTokens } })
+        }
+        if (chunk.type === 'finish') {
+          responseModel = modelIdFrom(chunk.replayState?.response?.responseModel)
+          const failure = chunk.reason?.failure
+          if (failure) error = failure.status === 429 ? 'RATE_LIMIT' : failure.code
+        }
+        yield chunk
+      }
+    } catch (cause: any) {
+      error = options.signal?.aborted ? 'CANCELLED' : cause?.status === 429 ? 'RATE_LIMIT' : cause?.code ?? 'TRANSPORT'
+      throw cause
+    } finally {
+      const usage = running?.end()
+      trace?.attempts.push({ phase: 'primary', requestedModel: options.model, responseModel, startedAt, firstReasoningMs, firstTextMs, usage,
+        elapsedMs: Date.now() - startedAt, error: error ?? (options.signal?.aborted ? 'CANCELLED' : undefined) })
+    }
   })
   ctx.on('session/event', (session: any, event: any) => {
-    if (event?.type !== 'turn/end') return
+    if (event?.type !== 'turn/start' && event?.type !== 'turn/end') return
     const id = String(session.id)
+    if (event.type === 'turn/start') {
+      turnStarts.set(id, { turn: event.data.turn, at: Date.now() })
+      return
+    }
+    turnStarts.delete(id)
     const turn = activeTurns.get(id)
     if (turn?.turn === event.data?.turn) {
       tasks.cancel(id, turn.turn)
       activeTurns.delete(id)
+      const modelCalls = activity.finishTurn(id, turn.turn)
+      void history.finish(turn, tasks, modelCalls)?.catch(() => ctx.logger.warn('LMO turn history could not be saved'))
     }
-  })
+  }, { global: true })
   ctx.on('session/disposed', (session: any) => {
     tasks.cancel(String(session.id))
+    activity.discardTurn(String(session.id))
     activeTurns.delete(String(session.id))
-  })
+    turnStarts.delete(String(session.id))
+  }, { global: true })
   ctx.systemPrompt.section({ name: 'lmo:lead', order: 128, interpolate: false,
     text: (assembly: any) => {
       if (assembly.modelSelection?.provider !== ROUTE || assembly.modelSelection?.model !== MODEL) return ''
@@ -208,15 +306,36 @@ export function apply(ctx: any, config: any) {
       ...(['queued', 'running', 'retrying'].includes(status) && deadlineAt ? { deadlineAt, ...(progressAt ? { progressAt } : {}) } : {}),
       ...(output || patch ? { output, patch, verified } : {}),
     }))
+  const collect = async (turn: TurnTrace, ids: string[], signal: AbortSignal, wait: boolean, takeover: boolean) => {
+    const rows = await tasks.collect(turn, ids, signal, wait, takeover)
+    if (rows.some(row => row.output !== null || row.patch !== null)) turn.collected = true
+    return { tasks: resultsForLead(rows) }
+  }
   const register = (definition: any) => ctx.effect(() => ctx.tools.register(defineTool(definition), { when: toolScope }))
+  register({
+    name: 'lmo_inspect_source', description: 'Confirm source directory and files in one call before evidence. Omit paths for a fixed snapshot to discover files from SOURCE-SNAPSHOT.json. Reads metadata and the manifest only, no source bodies or model calls.',
+    parameters: {
+      root: { type: 'string', required: true, description: 'Absolute source root.' },
+      paths: { type: 'array', items: { type: 'string' }, description: '1 to 12 relative file paths. Omit to read SOURCE-SNAPSHOT.json.' },
+    }, output,
+    async execute(args: { root: string; paths?: string[] }, exec: any) {
+      ownerOf(exec)
+      if (!args.root || !isAbsolute(args.root)) throw new Error('LMO_EVIDENCE_ROOT_INVALID: provide an absolute root')
+      scope(exec.agent, ctx, resolve(args.root), false)
+      try { scope(exec.agent, ctx, await realpath(args.root), false) }
+      catch (error: any) { if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error }
+      return inspectSource(args.root, args.paths, exec.signal)
+    },
+  })
   register({
     name: 'lmo_dispatch', description: 'Queue up to four independent jobs. Wait for results in the same call when dependent.',
     parameters: { wait: { type: 'boolean', description: 'Wait up to 60 seconds and return drafts or pending handles.' },
       tasks: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
-      kind: { type: 'string', required: true, enum: ['analysis', 'code'] },
+      kind: { type: 'string', required: true, enum: ['analysis', 'code', 'evidence'] },
       objective: { type: 'string', required: true, description: 'Goal and testable acceptance criteria.' },
+      root: { type: 'string', description: 'Absolute source directory for evidence only. Defaults to the session working directory. paths are relative to this root; changing shell directory does not change it.' },
       input: { type: 'string', description: 'Authorized text for an analysis task.' },
-      paths: { type: 'array', items: { type: 'string' }, description: 'List specific project-relative files, including new source and test files. No directory, wildcard or trailing slash.' },
+      paths: { type: 'array', items: { type: 'string' }, description: 'Project-relative files for a code or evidence task. List individual files, including new source and test files. No directory, wildcard or trailing slash.' },
     } } } }, output,
     async execute(args: { tasks: Job[]; wait?: boolean }, exec: any) {
       await ready
@@ -228,8 +347,15 @@ export function apply(ctx: any, config: any) {
         if (!turn.cwd) throw new Error('LMO_WORKSPACE_REQUIRED')
         scope(exec.agent, ctx, (await workspaceRoot(turn.cwd, exec.signal)).root, false)
       }
+      for (const task of args.tasks.filter(task => task.kind === 'evidence')) {
+        const root = task.root ?? turn.cwd
+        if (!root || !isAbsolute(root)) throw new Error('LMO_EVIDENCE_ROOT_INVALID: provide an absolute root')
+        scope(exec.agent, ctx, resolve(root), false)
+        try { scope(exec.agent, ctx, await realpath(root), false) }
+        catch (error: any) { if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error }
+      }
       const queued = tasks.dispatch(turn, String(exec.callId), args.tasks, current)
-      if (args.wait) return { tasks: resultsForLead(await tasks.collect(turn, queued.map(row => row.id), exec.signal, true, false)) }
+      if (args.wait) return collect(turn, queued.map(row => row.id), exec.signal, true, false)
       return { tasks: queued.map(({ id, status }) => ({ id, status })) }
     },
   })
@@ -239,7 +365,7 @@ export function apply(ctx: any, config: any) {
       wait: { type: 'boolean' }, takeover: { type: 'boolean', description: 'Mark failed tasks that the lead will handle itself.' } },
     output,
     async execute(args: { ids: string[]; wait?: boolean; takeover?: boolean }, exec: any) {
-      return { tasks: resultsForLead(await tasks.collect(ownerOf(exec), args.ids, exec.signal, args.wait ?? true, args.takeover ?? false)) }
+      return collect(ownerOf(exec), args.ids, exec.signal, args.wait ?? true, args.takeover ?? false)
     },
   })
   register({
@@ -249,7 +375,7 @@ export function apply(ctx: any, config: any) {
     output,
     async execute(args: { id: string; revision: string; reviewed: boolean }, exec: any) {
       const owner = ownerOf(exec)
-      if (owner.preview) throw new Error('LMO_PREVIEW_ONLY')
+      requireWritable(owner)
       if (!args.reviewed) throw new Error('LMO_REVIEW_REQUIRED')
       const patch = tasks.reviewed(owner, args.id, args.revision)
       if (!owner.cwd || (await workspaceRoot(owner.cwd, exec.signal)).root !== patch.root) throw new Error('LMO_WORKSPACE_CHANGED')
@@ -263,6 +389,7 @@ export function apply(ctx: any, config: any) {
     parameters: { rollbackId: { type: 'string' } }, output,
     async execute(args: { rollbackId?: string }, exec: any) {
       const owner = ownerOf(exec)
+      requireWritable(owner)
       if (!owner.cwd) throw new Error('LMO_WORKSPACE_REQUIRED')
       const { root } = await workspaceRoot(owner.cwd, exec.signal)
       const result = await rollbackLatest(root, recovery, exec.signal, () => scope(exec.agent, ctx, root, true), args.rollbackId)
@@ -332,6 +459,16 @@ export function apply(ctx: any, config: any) {
         const action = url.searchParams.get('action')
         try {
           await ready
+          if (req.method === 'GET' && action === 'progress') {
+            const session = bounded(url.searchParams.get('session'), 512, 'session ID')
+            return json(res, 200, { progress: activeTurns.get(session)?.reportProgress ?? null, models: activity.forSession(session) })
+          }
+          if (req.method === 'GET' && action === 'turn') {
+            const session = bounded(url.searchParams.get('session'), 512, 'session ID')
+            const turn = Number(bounded(url.searchParams.get('turn'), 16, 'turn number'))
+            if (!Number.isSafeInteger(turn) || turn < 1) return json(res, 400, { error: 'LMO_INVALID_TURN' })
+            return json(res, 200, { trace: await history.read(session, turn) ?? null })
+          }
           if (req.method === 'GET' && action === 'activity') {
             const call = bounded(url.searchParams.get('call'), 256, 'tool call ID')
             return json(res, 200, { tasks: tasks.forCall(call) })
